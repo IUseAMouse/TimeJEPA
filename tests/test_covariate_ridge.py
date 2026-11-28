@@ -74,3 +74,15 @@ def test_too_few_windows_and_series_without_covariates():
     corr, used = CR.corrections([y[T - short:T], y[:T]], [feats, None], H, _last_cycle)
     assert used == 0 and corr == [None, None]
     assert CR.origins(T, H)[0] == T - H and len(CR.origins(T, H)) == CR.MAX_WINDOWS
+
+
+def test_nothing_is_extrapolated():
+    """A covariate that barely moved on the past windows and jumps on the horizon: the
+    correction stays within the errors seen, whatever the size of the jump."""
+    y, promo, _ = _series(effect=4.0, seed=4)
+    price = 10.0 + 0.001 * promo                      # the same signal, on a hair of a scale
+    price[T:] = 500.0                                 # then a jump of 50 000 standard deviations
+    feats = CR.encode({"price": price[:T]}, {"price": price[T:]})
+    corr, used = CR.corrections([y[:T]], [feats], H, _last_cycle)
+    assert used == 1 and np.abs(corr[0]).max() < 10.0
+

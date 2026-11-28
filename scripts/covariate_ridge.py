@@ -17,7 +17,11 @@ Choices, and their alternatives:
     moves only when the covariates leave their usual values (alternative: an intercept,
     which also corrects the level of the model);
   * the penalty is chosen per series by leaving one window out, "no correction" being one of
-    the candidates: a covariate that does not help on the past windows is not used.
+    the candidates: a covariate that does not help on the past windows is not used;
+  * nothing is extrapolated: on the horizon a covariate is read inside the range it had on
+    the fitted windows, and a correction never exceeds the largest error seen there (a
+    price that barely moved on the past windows and then jumps would otherwise move the
+    forecast by hundreds of times its scale).
 """
 
 from typing import Callable, Dict, List, Optional, Sequence
@@ -98,6 +102,7 @@ def fit(features: np.ndarray, errors: np.ndarray, windows: np.ndarray) -> Option
     if best is None:
         return None
     return {"mean": mean, "std": std, "keep": keep, "beta": _ridge(z, r, best),
+            "low": z.min(0), "high": z.max(0), "cap": float(np.abs(r).max()),
             "penalty": best, "gain": 1.0 - best_err / max(base, 1e-12)}
 
 
@@ -129,6 +134,7 @@ def corrections(targets: Sequence[np.ndarray], features: Sequence[Optional[np.nd
             continue
         future = features[i][len(targets[i]):len(targets[i]) + h]
         z = (future[:, model["keep"]] - model["mean"][model["keep"]]) / model["std"][model["keep"]]
-        out[i] = z @ model["beta"]
+        z = np.clip(z, model["low"], model["high"])
+        out[i] = np.clip(z @ model["beta"], -model["cap"], model["cap"])
         used += 1
     return out, used
