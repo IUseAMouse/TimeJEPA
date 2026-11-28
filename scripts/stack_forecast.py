@@ -35,12 +35,18 @@ def _max_len(model) -> int:
 
 
 def mixture_weights(model, pasts: Sequence[np.ndarray], h: int, season: Optional[float],
-                    device, batch_size: int = 64) -> Tuple[Dict[float, float], dict]:
+                    device, batch_size: int = 64,
+                    max_series: int = 0) -> Tuple[Dict[float, float], dict]:
     """RateIN weights of a task, pooled over its series like the metric, and the selector's
-    diagnostic. `pasts` must end before every target the task scores."""
+    diagnostic. `pasts` must end before every target the task scores. `max_series` > 0
+    fits the weights on that many series, evenly spaced in the list, instead of all of them
+    (the weights are one pooled ratio per rate: a few thousand series pin them down)."""
+    pasts = list(pasts)
+    if max_series and len(pasts) > max_series:
+        pasts = [pasts[i] for i in np.linspace(0, len(pasts) - 1, max_series).round().astype(int)]
     candidates = tuple(ratein_mod.K_CANDIDATES) + tuple(1.0 / m for m in K_UP)
     _, diag = EG._backtest_series_k(
-        model, list(pasts), h, 0, _max_len(model), model.patching.stride,
+        model, pasts, h, 0, _max_len(model), model.patching.stride,
         model.patching.patch_size, device, batch_size, pooled=True, k_candidates=candidates,
         min_bt=MIN_BT, n_bt_windows=BT_WINDOWS, freq_season=season)
     return EG._mix_weights(diag["ratios"]), diag

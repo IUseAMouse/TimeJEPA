@@ -82,7 +82,8 @@ def last_value(context: np.ndarray, h: int, q: int) -> np.ndarray:
     return np.full((h, q), seen[-1] if seen.size else 0.0, dtype=np.float64)
 
 
-def predict_task(model, task, stack: str, device, batch_size: int, covariates: str = "none"):
+def predict_task(model, task, stack: str, device, batch_size: int, covariates: str = "none",
+                 selection_series: int = 0):
     """Predictions for every window of a fev task, and what the run did (weights, counts)."""
     import datasets
     import fev
@@ -107,7 +108,8 @@ def predict_task(model, task, stack: str, device, batch_size: int, covariates: s
         contexts = [np.asarray(row["target"], dtype=np.float32) for row in rows]
         if index == 0 and stack == "ratein":
             # The first window has the earliest cutoff: nothing a later window scores is in it.
-            weights, diag = SF.mixture_weights(model, contexts, h, season, device, batch_size)
+            weights, diag = SF.mixture_weights(model, contexts, h, season, device, batch_size,
+                                               max_series=selection_series)
             info["weights"] = {str(k): round(float(w), 4) for k, w in weights.items()}
             info["selection_series"] = diag.get("n_base")
         fans = SF.forecast(model, contexts, h, season, weights, device, batch_size,
@@ -253,6 +255,9 @@ def main():
     ap.add_argument("--name", default=None, help="model name written in the results")
     ap.add_argument("--tasks", default="", help="comma-separated task names to keep")
     ap.add_argument("--limit", type=int, default=0, help="keep the first N tasks")
+    ap.add_argument("--selection-series", type=int, default=0,
+                    help="fit the RateIN weights of a task on at most this many of its "
+                         "series, evenly spaced (default: all)")
     ap.add_argument("--graft", default=None,
                     help="a graft checkpoint of train_graft.py: items read whole by the "
                          "conditioned model, --model being its published trunk")
@@ -305,7 +310,7 @@ def main():
                                                    flip=a.stack != "raw")
         else:
             predictions, info = predict_task(model, task, a.stack, device, a.batch_size,
-                                             a.covariates)
+                                             a.covariates, a.selection_series)
         seconds = time.monotonic() - t0
         summary = task.evaluation_summary(
             predictions, model_name=name, inference_time_s=seconds,

@@ -122,3 +122,15 @@ def test_a_blank_history_gets_no_forecast():
     blank = np.full(300, np.nan, dtype=np.float32)
     fans = SF.forecast(model, [_series(1)[0][:600], blank], H, SEASON, {1: 0.5, 2: 0.5}, device)
     assert fans[0].shape == (H, len(LEVELS)) and fans[1] is None
+
+
+def test_weights_fitted_on_a_sample_of_the_series():
+    import stack_forecast as SF
+    model, device = _Repeat(), torch.device("cpu")
+    pasts = [y[:len(y) - WINDOWS * H] for y in _series(n=12)]
+    every, _ = SF.mixture_weights(model, pasts, H, SEASON, device, batch_size=8)
+    some, diag = SF.mixture_weights(model, pasts, H, SEASON, device, batch_size=8, max_series=6)
+    assert diag["n_base"] == 6 and set(some) == set(every)
+    same, _ = SF.mixture_weights(model, pasts, H, SEASON, device, batch_size=8, max_series=50)
+    assert same == every
+
