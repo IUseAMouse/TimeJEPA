@@ -15,6 +15,10 @@ are then forecast with those weights. The cycle length that sets the rate is the
 declared seasonality when it has one (above 1), the default cycle of the frequency
 otherwise (timejepa.data.frequency): metadata of the task, never its values.
 
+`--graft <checkpoint of train_graft.py>` evaluates the conditioned model instead: the
+rows of an item (its targets, its covariates known in advance, its covariates known up to
+the cutoff) are read together, with the flip on the targets (no RateIN on items yet).
+
 The output is one row per task in fev's own format (Task.evaluation_summary), so
 fev.leaderboard and the result files of the fev repository compare with it directly. A task
 already in the output file is skipped: an interrupted run resumes where it stopped.
@@ -136,6 +140,103 @@ def predict_task(model, task, stack: str, device, batch_size: int, covariates: s
     return predictions, info
 
 
+def _numbers(past, future, target, single: bool):
+    """A covariate column over the history and (when known) the horizon, as numbers. A
+    category becomes the mean of the target over the history where it occurred (smoothed
+    towards the mean of the series) when the item has one target, its code otherwise."""
+    past = np.asarray(past).ravel()
+    future = None if future is None else np.asarray(future).ravel()
+    if past.dtype.kind in "fiub":
+        return past.astype(np.float32), None if future is None else future.astype(np.float32)
+    both = past.astype(str) if future is None else np.concatenate([past, future]).astype(str)
+    values = sorted(set(both))
+    if single:
+        seen = np.isfinite(target)
+        mean = float(target[seen].mean()) if seen.any() else 0.0
+        table = {}
+        for v in values:
+            hit = (past.astype(str) == v) & seen
+            table[v] = (mean + float(target[hit].sum())) / (1.0 + int(hit.sum()))
+    else:
+        table = {v: float(i) for i, v in enumerate(values)}
+    coded = np.array([table[v] for v in both], dtype=np.float32)
+    return coded[:len(past)], None if future is None else coded[len(past):]
+
+
+def predict_task_items(model, task, device, batch_rows: int, flip: bool = True):
+    """Predictions of a conditioned model for every window of a fev task: each item read
+    whole (targets, known and past covariates)."""
+    import datasets
+    from timessm.conditioned import KNOWN
+    from timessm.patched import PAST_COVARIATE, TARGET
+
+    task.load_full_dataset()
+    h, q_out = task.horizon, len(LEVELS)
+    season = season_of(task.freq, task.seasonality)
+    w_item = 1.0 if season is None else frequency_mod.delta_scale(season, *model.delta_range)
+    max_len = model.input_length
+    info = {"season": season, "forecasts": 0, "fallbacks": 0, "rows_per_item": 0}
+    predictions = []
+    for window in task.iter_windows():
+        past, future = window.get_input_data()
+        targets = list(window.target_columns)
+        known, before = list(window.known_dynamic_columns), list(window.past_dynamic_columns)
+        roles = [TARGET] * len(targets) + [KNOWN] * len(known) + [PAST_COVARIATE] * len(before)
+        info["rows_per_item"] = len(roles)
+        items = []
+        for row, nxt in zip(past.with_format("numpy"), future.with_format("numpy")):
+            ys = [np.asarray(row[c], dtype=np.float32).ravel() for c in targets]
+            rows, ahead = list(ys), [np.full(h, np.nan, np.float32)] * len(targets)
+            for c in known:
+                ctx, fut = _numbers(row[c], nxt[c], ys[0], len(targets) == 1)
+                rows.append(ctx)
+                ahead.append(fut)
+            for c in before:
+                rows.append(_numbers(row[c], None, ys[0], len(targets) == 1)[0])
+                ahead.append(np.full(h, np.nan, np.float32))
+            items.append((np.stack(rows)[:, -max_len:], np.stack(ahead)))
+        fans = [None] * len(items)
+        size = max(1, batch_rows // len(roles))
+        order = sorted(range(len(items)), key=lambda i: items[i][0].shape[1])
+        role_t = torch.tensor(roles, device=device)
+        is_target = (role_t == TARGET)[None, :, None]
+        for j in range(0, len(order), size):
+            chunk = order[j:j + size]
+            width = max(items[i][0].shape[1] for i in chunk)
+            x = np.full((len(chunk), len(roles), width), np.nan, dtype=np.float32)
+            for b, i in enumerate(chunk):
+                x[b, :, width - items[i][0].shape[1]:] = items[i][0]
+            x = torch.from_numpy(x).to(device)
+            fut = torch.from_numpy(np.stack([items[i][1] for i in chunk])).to(device)
+            w = torch.full((len(chunk),), float(w_item), device=device)
+            with torch.no_grad():
+                out = model.forecast_items(x, n=h, w=w, roles=role_t, future=fut)
+                quants = out["quantiles_denorm"].double()
+                if flip:
+                    mirrored = model.forecast_items(torch.where(is_target, -x, x), n=h, w=w,
+                                                    roles=role_t, future=fut)
+                    quants = 0.5 * (quants - mirrored["quantiles_denorm"].double().flip(-1))
+            quants = quants[:, :len(targets)].cpu().numpy()
+            for b, i in enumerate(chunk):
+                fans[i] = quants[b]
+        columns = {c: {"predictions": [], **{str(q): [] for q in task.quantile_levels}}
+                   for c in targets}
+        for (rows, _), fan in zip(items, fans):
+            for k, c in enumerate(targets):
+                one = fan[k]
+                if not np.isfinite(one).all():
+                    one = last_value(rows[k], h, q_out)
+                    info["fallbacks"] += 1
+                info["forecasts"] += 1
+                columns[c]["predictions"].append(one[:, q_out // 2])
+                out = at_levels(one, task.quantile_levels)
+                for m, q in enumerate(task.quantile_levels):
+                    columns[c][str(q)].append(out[:, m])
+        predictions.append(datasets.DatasetDict(
+            {c: datasets.Dataset.from_dict(cols) for c, cols in columns.items()}))
+    return predictions, info
+
+
 def task_key(task) -> str:
     return task.task_name or task.dataset_config or task.dataset_path
 
@@ -152,6 +253,11 @@ def main():
     ap.add_argument("--name", default=None, help="model name written in the results")
     ap.add_argument("--tasks", default="", help="comma-separated task names to keep")
     ap.add_argument("--limit", type=int, default=0, help="keep the first N tasks")
+    ap.add_argument("--graft", default=None,
+                    help="a graft checkpoint of train_graft.py: items read whole by the "
+                         "conditioned model, --model being its published trunk")
+    ap.add_argument("--only-covariates", action="store_true",
+                    help="keep the tasks that have covariates, known in advance or not")
     ap.add_argument("--only-known", action="store_true",
                     help="keep the tasks that have covariates known in advance")
     ap.add_argument("--batch-size", type=int, default=64)
@@ -166,15 +272,22 @@ def main():
     from timessm import from_pretrained
 
     device = torch.device(a.device)
-    model = from_pretrained(a.model).to(device).eval()
-    name = a.name or (f"{Path(a.model).name}_{a.stack}"
-                      + ("_ridge" if a.covariates == "ridge" else ""))
+    if a.graft:
+        from timessm.conditioned import load_grafted
+        model = load_grafted(a.model, a.graft).to(device)
+        name = a.name or f"{Path(a.model).name}_graft_{Path(a.graft).stem}"
+    else:
+        model = from_pretrained(a.model).to(device).eval()
+        name = a.name or (f"{Path(a.model).name}_{a.stack}"
+                          + ("_ridge" if a.covariates == "ridge" else ""))
     tasks = fev.Benchmark.from_yaml(a.benchmark).tasks
     if a.tasks:
         keep = set(a.tasks.split(","))
         tasks = [t for t in tasks if task_key(t) in keep]
     if a.only_known:
         tasks = [t for t in tasks if t.known_dynamic_columns]
+    if a.only_covariates:
+        tasks = [t for t in tasks if t.known_dynamic_columns or t.past_dynamic_columns]
     if a.limit:
         tasks = tasks[:a.limit]
     done = set()
@@ -187,8 +300,12 @@ def main():
         if key in done:
             continue
         t0 = time.monotonic()
-        predictions, info = predict_task(model, task, a.stack, device, a.batch_size,
-                                         a.covariates)
+        if a.graft:
+            predictions, info = predict_task_items(model, task, device, a.batch_size,
+                                                   flip=a.stack != "raw")
+        else:
+            predictions, info = predict_task(model, task, a.stack, device, a.batch_size,
+                                             a.covariates)
         seconds = time.monotonic() - t0
         summary = task.evaluation_summary(
             predictions, model_name=name, inference_time_s=seconds,
