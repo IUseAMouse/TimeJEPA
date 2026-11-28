@@ -1,0 +1,174 @@
+"""
+A TimeSSM release on a fev benchmark (fev-bench by default), with its published inference
+stack: sign-flip averaging, the rate tied to the declared frequency, the RateIN mixture.
+
+    python scripts/evaluate_fev.py --model IUseAMouse/timessm-10m --out results/timessm_10m.csv
+    python scripts/evaluate_fev.py --model /path/to/export --benchmark tasks_mini.yaml \
+        --stack flip --tasks epf_np,ETT_1H --out results/mini_flip.csv
+
+Every target of every item is forecast as a univariate series: covariates and static
+columns are not read. The RateIN weights of a task are fitted once, on the histories of its
+first window, which end before every value the task scores (stack_forecast.py); the windows
+are then forecast with those weights. The cycle length that sets the rate is the task's
+declared seasonality when it has one (above 1), the default cycle of the frequency
+otherwise (timejepa.data.frequency): metadata of the task, never its values.
+
+The output is one row per task in fev's own format (Task.evaluation_summary), so
+fev.leaderboard and the result files of the fev repository compare with it directly. A task
+already in the output file is skipped: an interrupted run resumes where it stopped.
+
+Requires `fev` (pip install fev) and the timessm package (a TimeSSM checkout next to this
+repository, or TIMESSM=/path/to/TimeSSM).
+"""
+
+import argparse
+import json
+import logging
+import os
+import sys
+import time
+from pathlib import Path
+from typing import List, Optional
+
+import numpy as np
+import torch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+sys.path.insert(0, str(ROOT / "scripts"))
+for sibling in (os.environ.get("TIMESSM"), ROOT.parent / "TimeSSM", ROOT.parent / "TimeMamba"):
+    if sibling and (Path(sibling) / "src" / "timessm").is_dir():
+        sys.path.insert(0, str(Path(sibling) / "src"))
+        break
+
+import stack_forecast as SF  # noqa: E402
+from timejepa.data import frequency as frequency_mod  # noqa: E402
+
+logger = logging.getLogger("evaluate_fev")
+FEV_BENCH = ("https://raw.githubusercontent.com/autogluon/fev/refs/heads/main/"
+             "benchmarks/fev_bench/tasks.yaml")
+LEVELS = np.array([0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9])
+STACKS = ("ratein", "flip", "raw")
+
+
+def season_of(freq: str, seasonality: int) -> Optional[float]:
+    """Steps in the cycle the rate knob is set on: the task's seasonality when it names a
+    real cycle, the default cycle of the frequency otherwise; None for an unknown frequency
+    (the model then runs at its native rate, w = 1)."""
+    if seasonality and seasonality > 1:
+        return float(seasonality)
+    return frequency_mod.season_length(freq)
+
+
+def at_levels(fan: np.ndarray, levels: List[float]) -> np.ndarray:
+    """[h, 9] at the model's levels -> [h, len(levels)]: linear between levels, the outer
+    level beyond them."""
+    want = np.asarray(levels, dtype=np.float64)
+    if len(want) == len(LEVELS) and np.allclose(want, LEVELS):
+        return fan
+    return np.stack([np.interp(want, LEVELS, row) for row in fan])
+
+
+def last_value(context: np.ndarray, h: int, q: int) -> np.ndarray:
+    """What a series the stack cannot read gets: its last observed value, 0 without one."""
+    seen = context[np.isfinite(context)]
+    return np.full((h, q), seen[-1] if seen.size else 0.0, dtype=np.float64)
+
+
+def predict_task(model, task, stack: str, device, batch_size: int):
+    """Predictions for every window of a fev task, and what the run did (weights, counts)."""
+    import datasets
+    import fev
+
+    task.load_full_dataset()
+    h = task.horizon
+    season = season_of(task.freq, task.seasonality)
+    weights, info, fallbacks, n_series = None, {"season": season}, 0, 0
+    predictions = []
+    for index, window in enumerate(task.iter_windows()):
+        past, _ = fev.convert_input_data(window, adapter="datasets", as_univariate=True)
+        contexts = [np.asarray(row["target"], dtype=np.float32)
+                    for row in past.with_format("numpy")]
+        if index == 0 and stack == "ratein":
+            # The first window has the earliest cutoff: nothing a later window scores is in it.
+            weights, diag = SF.mixture_weights(model, contexts, h, season, device, batch_size)
+            info["weights"] = {str(k): round(float(w), 4) for k, w in weights.items()}
+            info["selection_series"] = diag.get("n_base")
+        fans = SF.forecast(model, contexts, h, season, weights, device, batch_size,
+                           flip=stack != "raw")
+        columns = {"predictions": []}
+        columns.update({str(q): [] for q in task.quantile_levels})
+        for context, fan in zip(contexts, fans):
+            if fan is None or not np.isfinite(fan).all():
+                fan = last_value(context, h, len(LEVELS))
+                fallbacks += 1
+            n_series += 1
+            columns["predictions"].append(fan[:, len(LEVELS) // 2].astype(np.float64))
+            out = at_levels(fan, task.quantile_levels)
+            for j, q in enumerate(task.quantile_levels):
+                columns[str(q)].append(out[:, j].astype(np.float64))
+        predictions.append(fev.utils.combine_univariate_predictions_to_multivariate(
+            datasets.Dataset.from_dict(columns), target_columns=window.target_columns))
+    info.update({"forecasts": n_series, "fallbacks": fallbacks})
+    return predictions, info
+
+
+def task_key(task) -> str:
+    return task.task_name or task.dataset_config or task.dataset_path
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--model", required=True, help="a Hugging Face id or an export directory")
+    ap.add_argument("--benchmark", default=FEV_BENCH, help="path or URL of a fev tasks file")
+    ap.add_argument("--out", type=Path, required=True, help="CSV, one row per task (resumed)")
+    ap.add_argument("--stack", choices=STACKS, default="ratein")
+    ap.add_argument("--name", default=None, help="model name written in the results")
+    ap.add_argument("--tasks", default="", help="comma-separated task names to keep")
+    ap.add_argument("--limit", type=int, default=0, help="keep the first N tasks")
+    ap.add_argument("--batch-size", type=int, default=64)
+    ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    a = ap.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    for noisy in ("httpx", "datasets", "huggingface_hub", "fsspec", "filelock", "urllib3"):
+        logging.getLogger(noisy).setLevel(logging.WARNING)
+
+    import fev
+    import pandas as pd
+    from timessm import from_pretrained
+
+    device = torch.device(a.device)
+    model = from_pretrained(a.model).to(device).eval()
+    name = a.name or f"{Path(a.model).name}_{a.stack}"
+    tasks = fev.Benchmark.from_yaml(a.benchmark).tasks
+    if a.tasks:
+        keep = set(a.tasks.split(","))
+        tasks = [t for t in tasks if task_key(t) in keep]
+    if a.limit:
+        tasks = tasks[:a.limit]
+    done = set()
+    if a.out.exists():
+        done = set(pd.read_csv(a.out)["task_name"].astype(str))
+    a.out.parent.mkdir(parents=True, exist_ok=True)
+    logger.info(f"{name}: {len(tasks)} tasks, {len(done)} already in {a.out}")
+    for i, task in enumerate(tasks):
+        key = task_key(task)
+        if key in done:
+            continue
+        t0 = time.monotonic()
+        predictions, info = predict_task(model, task, a.stack, device, a.batch_size)
+        seconds = time.monotonic() - t0
+        summary = task.evaluation_summary(
+            predictions, model_name=name, inference_time_s=seconds,
+            trained_on_this_dataset=False,
+            extra_info={"stack": a.stack, "stack_info": json.dumps(info)})
+        summary["task_name"] = key
+        pd.DataFrame([summary]).to_csv(a.out, mode="a", header=not a.out.exists(), index=False)
+        logger.info(f"[{i + 1}/{len(tasks)}] {key}: {task.eval_metric} {summary['test_error']:.4f} "
+                    f"MASE {summary.get('MASE', float('nan')):.4f} ({info['forecasts']} forecasts, "
+                    f"{seconds:.0f}s) {info.get('weights', '')}"
+                    + (f" fallbacks {info['fallbacks']}" if info["fallbacks"] else ""))
+
+
+if __name__ == "__main__":
+    main()
