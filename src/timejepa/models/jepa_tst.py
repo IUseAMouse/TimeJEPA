@@ -278,9 +278,9 @@ class JEPATST(nn.Module):
         # Model state
         self._pretrain_mode = True
         
-        print(f"JEPATST initialized:")
-        print(f"  Context: {input_length} tp -> {self.num_patches} patches")
-        print(f"  Target: {prediction_length} tp -> {self.num_target_patches} patches")
+        logger.info(f"JEPATST initialized: context {input_length} tp -> "
+                    f"{self.num_patches} patches, target {prediction_length} tp -> "
+                    f"{self.num_target_patches} patches")
         
     def set_pretrain_mode(self, mode: bool = True):
         """Set whether model is in pretrain or finetune mode."""

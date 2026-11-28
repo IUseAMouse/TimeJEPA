@@ -1059,7 +1059,7 @@ def main(cfg: DictConfig):
                 print(f"     WQL/ND:      {metrics['wql']:.4f}")
                 print(f"     R²:          {metrics['r2']:.4f}")
                 print(f"     Correlation: {metrics['correlation']:.4f}")
-                print(f"  vs baselines (MASE):")
+                print("  vs baselines (MASE):")
                 for bname, bm in metrics['_baselines'].items():
                     marker = ""
                     if metrics.get('mase') is not None and bm.get('mase') is not None:
@@ -1159,7 +1159,7 @@ def main(cfg: DictConfig):
     
     # Nixtla summary (already printed in create_nixtla_benchmark_table)
     if nixtla_results:
-        print(f"\nNixtla benchmark results saved to:")
+        print("\nNixtla benchmark results saved to:")
         print(f"   - {output_dir / 'nixtla_mse.csv'}")
         print(f"   - {output_dir / 'nixtla_mae.csv'}")
     
@@ -1177,12 +1177,12 @@ def main(cfg: DictConfig):
     print("=" * 80)
     print(f"  Results saved to: {output_dir}")
     if all_results:
-        print(f"     - local_results.json / local_results.csv")
-        print(f"     - horizon_metrics.json")
+        print("     - local_results.json / local_results.csv")
+        print("     - horizon_metrics.json")
     if nixtla_results:
-        print(f"     - nixtla_results.json")
-        print(f"     - nixtla_mse.csv / nixtla_mae.csv")
-    print(f"     - plots/")
+        print("     - nixtla_results.json")
+        print("     - nixtla_mse.csv / nixtla_mae.csv")
+    print("     - plots/")
     print("=" * 80)
 
 

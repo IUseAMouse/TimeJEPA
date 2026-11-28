@@ -167,7 +167,7 @@ class DataArchive:
                 else:
                     logger.info("All files already extracted")
             
-            logger.info(f"Extraction complete")
+            logger.info("Extraction complete")
             return extract_to
             
         except zipfile.BadZipFile as e:
@@ -197,7 +197,7 @@ def save_processed_data(
         'median_len': np.median(lengths)
     }
     
-    logger.info(f"Dataset statistics:")
+    logger.info("Dataset statistics:")
     logger.info(f"  - Number of series: {stats['num_series']}")
     logger.info(f"  - Total datapoints: {stats['total_points']:,}")
     logger.info(f"  - Length range: [{stats['min_len']}, {stats['max_len']}]")

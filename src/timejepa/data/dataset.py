@@ -288,7 +288,7 @@ class TimeSeriesDataset(Dataset):
         self.window_indices = self._generate_window_indices()
 
         if self.augmentations is not None:
-            logger.info(f"Augmentations configured (applied via AugmentedSubset)")
+            logger.info("Augmentations configured (applied via AugmentedSubset)")
             self._log_augmentation_config()
 
         self._log_multi_resolution_coverage()
