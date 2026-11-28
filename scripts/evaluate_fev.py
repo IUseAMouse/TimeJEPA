@@ -6,8 +6,10 @@ stack: sign-flip averaging, the rate tied to the declared frequency, the RateIN 
     python scripts/evaluate_fev.py --model /path/to/export --benchmark tasks_mini.yaml \
         --stack flip --tasks epf_np,ETT_1H --out results/mini_flip.csv
 
-Every target of every item is forecast as a univariate series: covariates and static
-columns are not read. The RateIN weights of a task are fitted once, on the histories of its
+Every target of every item is forecast as a univariate series; static columns are not
+read. `--covariates ridge` then adds, per series, the effect of the covariates known in
+advance, fitted outside the model on its errors over past windows (covariate_ridge.py);
+without it covariates are not read at all. The RateIN weights of a task are fitted once, on the histories of its
 first window, which end before every value the task scores (stack_forecast.py); the windows
 are then forecast with those weights. The cycle length that sets the rate is the task's
 declared seasonality when it has one (above 1), the default cycle of the frequency
@@ -41,6 +43,7 @@ for sibling in (os.environ.get("TIMESSM"), ROOT.parent / "TimeSSM", ROOT.parent 
         sys.path.insert(0, str(Path(sibling) / "src"))
         break
 
+import covariate_ridge as CR  # noqa: E402
 import stack_forecast as SF  # noqa: E402
 from timejepa.data import frequency as frequency_mod  # noqa: E402
 
@@ -75,7 +78,7 @@ def last_value(context: np.ndarray, h: int, q: int) -> np.ndarray:
     return np.full((h, q), seen[-1] if seen.size else 0.0, dtype=np.float64)
 
 
-def predict_task(model, task, stack: str, device, batch_size: int):
+def predict_task(model, task, stack: str, device, batch_size: int, covariates: str = "none"):
     """Predictions for every window of a fev task, and what the run did (weights, counts)."""
     import datasets
     import fev
@@ -83,12 +86,21 @@ def predict_task(model, task, stack: str, device, batch_size: int):
     task.load_full_dataset()
     h = task.horizon
     season = season_of(task.freq, task.seasonality)
-    weights, info, fallbacks, n_series = None, {"season": season}, 0, 0
+    weights, info, fallbacks, n_series, corrected = None, {"season": season}, 0, 0, 0
+    known = list(task.known_dynamic_columns) if covariates == "ridge" else []
+    mid = len(LEVELS) // 2
+
+    def medians(histories, horizon):
+        # The past windows are forecast without RateIN: the flip alone, one pass per window.
+        fans = SF.forecast(model, histories, horizon, season, None, device, batch_size,
+                           flip=stack != "raw")
+        return [None if f is None or not np.isfinite(f).all() else f[:, mid] for f in fans]
+
     predictions = []
     for index, window in enumerate(task.iter_windows()):
-        past, _ = fev.convert_input_data(window, adapter="datasets", as_univariate=True)
-        contexts = [np.asarray(row["target"], dtype=np.float32)
-                    for row in past.with_format("numpy")]
+        past, future = fev.convert_input_data(window, adapter="datasets", as_univariate=True)
+        rows = list(past.with_format("numpy"))
+        contexts = [np.asarray(row["target"], dtype=np.float32) for row in rows]
         if index == 0 and stack == "ratein":
             # The first window has the earliest cutoff: nothing a later window scores is in it.
             weights, diag = SF.mixture_weights(model, contexts, h, season, device, batch_size)
@@ -96,12 +108,21 @@ def predict_task(model, task, stack: str, device, batch_size: int):
             info["selection_series"] = diag.get("n_base")
         fans = SF.forecast(model, contexts, h, season, weights, device, batch_size,
                            flip=stack != "raw")
+        shifts = [None] * len(contexts)
+        if known:
+            ahead = list(future.with_format("numpy"))
+            feats = [CR.encode({c: row[c] for c in known}, {c: nxt[c] for c in known})
+                     for row, nxt in zip(rows, ahead)]
+            shifts, used = CR.corrections(contexts, feats, h, medians)
+            corrected += used
         columns = {"predictions": []}
         columns.update({str(q): [] for q in task.quantile_levels})
-        for context, fan in zip(contexts, fans):
+        for context, fan, shift in zip(contexts, fans, shifts):
             if fan is None or not np.isfinite(fan).all():
                 fan = last_value(context, h, len(LEVELS))
                 fallbacks += 1
+            elif shift is not None and np.isfinite(shift).all():
+                fan = fan + shift[:, None]
             n_series += 1
             columns["predictions"].append(fan[:, len(LEVELS) // 2].astype(np.float64))
             out = at_levels(fan, task.quantile_levels)
@@ -110,6 +131,8 @@ def predict_task(model, task, stack: str, device, batch_size: int):
         predictions.append(fev.utils.combine_univariate_predictions_to_multivariate(
             datasets.Dataset.from_dict(columns), target_columns=window.target_columns))
     info.update({"forecasts": n_series, "fallbacks": fallbacks})
+    if known:
+        info.update({"known_covariates": len(known), "corrected": corrected})
     return predictions, info
 
 
@@ -123,9 +146,14 @@ def main():
     ap.add_argument("--benchmark", default=FEV_BENCH, help="path or URL of a fev tasks file")
     ap.add_argument("--out", type=Path, required=True, help="CSV, one row per task (resumed)")
     ap.add_argument("--stack", choices=STACKS, default="ratein")
+    ap.add_argument("--covariates", choices=("none", "ridge"), default="none",
+                    help="ridge: known-future covariates through a per-series regression "
+                         "on the model's past errors")
     ap.add_argument("--name", default=None, help="model name written in the results")
     ap.add_argument("--tasks", default="", help="comma-separated task names to keep")
     ap.add_argument("--limit", type=int, default=0, help="keep the first N tasks")
+    ap.add_argument("--only-known", action="store_true",
+                    help="keep the tasks that have covariates known in advance")
     ap.add_argument("--batch-size", type=int, default=64)
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     a = ap.parse_args()
@@ -139,11 +167,14 @@ def main():
 
     device = torch.device(a.device)
     model = from_pretrained(a.model).to(device).eval()
-    name = a.name or f"{Path(a.model).name}_{a.stack}"
+    name = a.name or (f"{Path(a.model).name}_{a.stack}"
+                      + ("_ridge" if a.covariates == "ridge" else ""))
     tasks = fev.Benchmark.from_yaml(a.benchmark).tasks
     if a.tasks:
         keep = set(a.tasks.split(","))
         tasks = [t for t in tasks if task_key(t) in keep]
+    if a.only_known:
+        tasks = [t for t in tasks if t.known_dynamic_columns]
     if a.limit:
         tasks = tasks[:a.limit]
     done = set()
@@ -156,17 +187,20 @@ def main():
         if key in done:
             continue
         t0 = time.monotonic()
-        predictions, info = predict_task(model, task, a.stack, device, a.batch_size)
+        predictions, info = predict_task(model, task, a.stack, device, a.batch_size,
+                                         a.covariates)
         seconds = time.monotonic() - t0
         summary = task.evaluation_summary(
             predictions, model_name=name, inference_time_s=seconds,
             trained_on_this_dataset=False,
-            extra_info={"stack": a.stack, "stack_info": json.dumps(info)})
+            extra_info={"stack": a.stack, "covariates": a.covariates,
+                        "stack_info": json.dumps(info)})
         summary["task_name"] = key
         pd.DataFrame([summary]).to_csv(a.out, mode="a", header=not a.out.exists(), index=False)
         logger.info(f"[{i + 1}/{len(tasks)}] {key}: {task.eval_metric} {summary['test_error']:.4f} "
                     f"MASE {summary.get('MASE', float('nan')):.4f} ({info['forecasts']} forecasts, "
                     f"{seconds:.0f}s) {info.get('weights', '')}"
+                    + (f" corrected {info['corrected']}" if "corrected" in info else "")
                     + (f" fallbacks {info['fallbacks']}" if info["fallbacks"] else ""))
 
 
