@@ -14,6 +14,9 @@ ones on the tasks it has (a run restricted to the covariate tasks on top of a fu
 Tasks one of our entries lacks are reported and left out of every score of the table, so
 that all rows are compared on the same tasks.
 
+Our own entries follow the same rule on the tasks of OURS_TRAINED_ON (the ERCOT loads, whose
+measurements were in every training corpus so far).
+
 `--exposed` lists tasks to leave out in a second table: datasets our checkpoints were not
 trained on but were selected with (the held-out dev subsets of the corpus).
 """
@@ -35,6 +38,14 @@ DEV_EXPOSED = ("favorita_stores_1D", "favorita_stores_1M", "favorita_stores_1W",
                "proenfo_gfc17")
 
 
+# fev-bench tasks whose measurements were in the training corpus of every TimeSSM checkpoint
+# so far: the corpus held the hourly demand of the Texas grid's weather zones as the US EIA
+# publishes it (EIA-930, from May 2019), the quantity the ERCOT tasks score up to August 2021
+# (not the same file: the two differ by 1 to 2 % on the large zones, correlation 0.995). Our
+# error there is replaced by Chronos-Bolt's, fev's rule for a model trained on a task's data.
+OURS_TRAINED_ON = ("ercot_1H", "ercot_1D", "ercot_1W", "ercot_1M")
+
+
 def _columns(value) -> list:
     return ast.literal_eval(value) if isinstance(value, str) and value.startswith("[") else []
 
@@ -53,7 +64,7 @@ def load_ours(spec: str) -> pd.DataFrame:
     parts = [pd.read_csv(f) for f in files.split("+")]
     df = pd.concat(parts, ignore_index=True).drop_duplicates("task_name", keep="last")
     df["entry"] = name or Path(files.split("+")[0]).stem
-    df["trained_on_this_dataset"] = False
+    df["trained_on_this_dataset"] = df["task_name"].isin(OURS_TRAINED_ON)
     return df
 
 
