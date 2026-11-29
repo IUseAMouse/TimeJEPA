@@ -19,7 +19,9 @@ otherwise (timejepa.data.frequency): metadata of the task, never its values.
 
 `--graft <checkpoint of train_graft.py>` evaluates the conditioned model instead: the
 rows of an item (its targets, its covariates known in advance, its covariates known up to
-the cutoff) are read together, with the flip on the targets (no RateIN on items yet).
+the cutoff) are read together, with the flip on the targets (no RateIN on items yet). With `--covariates
+regress` as well, the in-context regression goes on top of the graft: fitted on the errors
+the grafted model still makes over the context, added to its forecast.
 
 The output is one row per task in fev's own format (Task.evaluation_summary), so
 fev.leaderboard and the result files of the fev repository compare with it directly. A task
@@ -222,9 +224,53 @@ def _numbers(past, future, target, single: bool):
     return coded[:len(past)], None if future is None else coded[len(past):]
 
 
-def predict_task_items(model, task, device, batch_rows: int, flip: bool = True):
+def items_regress(model, x, fut, roles, w, h: int, quants: np.ndarray, flip: bool):
+    """The in-context regression on top of a conditioned model, for a batch of items:
+    x [B, V, L] raw, fut [B, V, h], roles [V], quants [B, T, h, Q] the grafted forecasts of
+    the T target rows (first rows of the items). Returns (quants with the shifts added, the
+    number of forecasts corrected). The targets' context errors are those of the model
+    reading the item; the surprises of the rows given in advance are those of the model
+    reading each of them alone."""
+    from timessm import regress as RG
+    from timessm.conditioned import KNOWN
+    from timessm.patched import TARGET
+
+    B, V, L = x.shape
+    known = [v for v in range(V) if int(roles[v]) == KNOWN]
+    targets = [v for v in range(V) if int(roles[v]) == TARGET]
+    if not known:
+        return quants, 0
+    is_target = (roles == TARGET)[None, :, None]
+    read = RG.backtest_items(model, x, w, roles, fut, None, h)
+    fit = read["fit"]
+    if flip:
+        mirrored = RG.backtest_items(model, torch.where(is_target, -x, x), w, roles, fut, None, h)
+        fit = 0.5 * (fit - mirrored["fit"])
+    rows = x[:, known].reshape(B * len(known), L)
+    alone = RG.backtest(model, rows, w.repeat_interleave(len(known)), n=h, flip=flip)
+    mid = alone["quantiles"].shape[-1] // 2
+    cov_x = alone["x"].reshape(B, len(known), -1)
+    cov_fit = alone["fit"].reshape(B, len(known), -1)
+    cov_med = alone["quantiles"][..., mid].reshape(B, len(known), h)
+    ahead = fut[:, known].double().cpu().numpy()
+    out, used = quants.copy(), 0
+    for b in range(B):
+        covs = [(np.concatenate([cov_x[b, c], ahead[b, c]]), np.concatenate([cov_fit[b, c], cov_med[b, c]]))
+                for c in range(len(known))]
+        for k, v in enumerate(targets):
+            shift, _ = RG.correction({"x": read["x"][b, v], "fit": fit[b, v]}, covs,
+                                     read["x"].shape[-1], h)
+            if shift is not None and np.isfinite(shift).all():
+                out[b, k] += shift[:, None]
+                used += 1
+    return out, used
+
+
+def predict_task_items(model, task, device, batch_rows: int, flip: bool = True,
+                       regress: bool = False):
     """Predictions of a conditioned model for every window of a fev task: each item read
-    whole (targets, known and past covariates)."""
+    whole (targets, known and past covariates). `regress`: the in-context regression on the
+    rows given in advance, on top (items_regress)."""
     import datasets
     from timessm.conditioned import KNOWN
     from timessm.patched import PAST_COVARIATE, TARGET
@@ -235,6 +281,8 @@ def predict_task_items(model, task, device, batch_rows: int, flip: bool = True):
     w_item = 1.0 if season is None else frequency_mod.delta_scale(season, *model.delta_range)
     max_len = model.input_length
     info = {"season": season, "forecasts": 0, "fallbacks": 0, "rows_per_item": 0}
+    if regress:
+        info["corrected"] = 0
     predictions = []
     for window in task.iter_windows():
         past, future = window.get_input_data()
@@ -276,6 +324,9 @@ def predict_task_items(model, task, device, batch_rows: int, flip: bool = True):
                                                     roles=role_t, future=fut)
                     quants = 0.5 * (quants - mirrored["quantiles_denorm"].double().flip(-1))
             quants = quants[:, :len(targets)].cpu().numpy()
+            if regress:
+                quants, used = items_regress(model, x, fut, role_t, w, h, quants, flip)
+                info["corrected"] += used
             for b, i in enumerate(chunk):
                 fans[i] = quants[b]
         columns = {c: {"predictions": [], **{str(q): [] for q in task.quantile_levels}}
@@ -338,7 +389,8 @@ def main():
     if a.graft:
         from timessm.conditioned import load_grafted
         model = load_grafted(a.model, a.graft).to(device)
-        name = a.name or f"{Path(a.model).name}_graft_{Path(a.graft).stem}"
+        name = a.name or (f"{Path(a.model).name}_graft_{Path(a.graft).stem}"
+                          + ("_regress" if a.covariates == "regress" else ""))
     else:
         model = from_pretrained(a.model).to(device).eval()
         name = a.name or (f"{Path(a.model).name}_{a.stack}"
@@ -365,7 +417,8 @@ def main():
         t0 = time.monotonic()
         if a.graft:
             predictions, info = predict_task_items(model, task, device, a.batch_size,
-                                                   flip=a.stack != "raw")
+                                                   flip=a.stack != "raw",
+                                                   regress=a.covariates == "regress")
         else:
             predictions, info = predict_task(model, task, a.stack, device, a.batch_size,
                                              a.covariates, a.selection_series)
