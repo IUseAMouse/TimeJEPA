@@ -9,7 +9,9 @@ stack: sign-flip averaging, the rate tied to the declared frequency, the RateIN 
 Every target of every item is forecast as a univariate series; static columns are not
 read. `--covariates ridge` then adds, per series, the effect of the covariates known in
 advance, fitted outside the model on its errors over past windows (covariate_ridge.py);
-without it covariates are not read at all. The RateIN weights of a task are fitted once, on the histories of its
+`--covariates regress` fits it on the model's own next-patch errors over the whole context,
+against what the model could not foresee of each covariate (timessm.regress: no forecast of
+past windows, one pass per row); without either covariates are not read at all. The RateIN weights of a task are fitted once, on the histories of its
 first window, which end before every value the task scores (stack_forecast.py); the windows
 are then forecast with those weights. The cycle length that sets the rate is the task's
 declared seasonality when it has one (above 1), the default cycle of the frequency
@@ -92,7 +94,7 @@ def predict_task(model, task, stack: str, device, batch_size: int, covariates: s
     h = task.horizon
     season = season_of(task.freq, task.seasonality)
     weights, info, fallbacks, n_series, corrected = None, {"season": season}, 0, 0, 0
-    known = list(task.known_dynamic_columns) if covariates == "ridge" else []
+    known = list(task.known_dynamic_columns) if covariates in ("ridge", "regress") else []
     mid = len(LEVELS) // 2
 
     def medians(histories, horizon):
@@ -119,7 +121,11 @@ def predict_task(model, task, stack: str, device, batch_size: int, covariates: s
             ahead = list(future.with_format("numpy"))
             feats = [CR.encode({c: row[c] for c in known}, {c: nxt[c] for c in known})
                      for row, nxt in zip(rows, ahead)]
-            shifts, used = CR.corrections(contexts, feats, h, medians)
+            if covariates == "regress":
+                shifts, used = regress_shifts(model, contexts, feats, h, season, device,
+                                              batch_size, flip=stack != "raw")
+            else:
+                shifts, used = CR.corrections(contexts, feats, h, medians)
             corrected += used
         columns = {"predictions": []}
         columns.update({str(q): [] for q in task.quantile_levels})
@@ -140,6 +146,57 @@ def predict_task(model, task, stack: str, device, batch_size: int, covariates: s
     if known:
         info.update({"known_covariates": len(known), "corrected": corrected})
     return predictions, info
+
+
+def regress_shifts(model, contexts, feats, h: int, season, device, batch_rows: int, flip: bool):
+    """Additive corrections [h] of each series (None: no correction) and how many were made,
+    by timessm.regress: the target and each covariate column are read by the model as series
+    alone (one pass each: their next-patch forecasts over the context and their forecast of
+    the horizon), then the target's context errors are regressed on the covariates' own.
+    `feats[i]` [T_i + h, F]: the columns of covariate_ridge.encode, or None."""
+    from timessm import regress as RG
+
+    w = 1.0 if season is None else frequency_mod.delta_scale(season, *model.delta_range)
+    max_len = model.input_length
+    series = [i for i, f in enumerate(feats) if f is not None and len(contexts[i]) >= 3 * model.patch]
+    # A batch holds whole series (a target and its columns) of one padded length: the model
+    # is not exactly blind to empty tokens on the left, so no row is padded for another's sake.
+    tokens = lambda i: -(-min(len(contexts[i]), max_len) // model.patch)
+    series.sort(key=tokens)
+    shifts, used, at = [None] * len(contexts), 0, 0
+    while at < len(series):
+        chunk, n_rows = [], 0
+        while at < len(series) and tokens(series[at]) == tokens(series[at - len(chunk)]) and (
+                not chunk or n_rows + 1 + feats[series[at]].shape[1] <= batch_rows):
+            chunk.append(series[at])
+            n_rows += 1 + feats[series[at]].shape[1]
+            at += 1
+        width = tokens(chunk[0]) * model.patch
+        x = np.full((n_rows, width), np.nan, dtype=np.float32)
+        r = 0
+        for i in chunk:
+            T = len(contexts[i])
+            cols = [contexts[i]] + [feats[i][:T, c] for c in range(feats[i].shape[1])]
+            for col in cols:
+                col = np.asarray(col, dtype=np.float32)[-max_len:]
+                x[r, width - len(col):] = col
+                r += 1
+        res = RG.backtest(model, torch.from_numpy(x).to(device),
+                          torch.full((n_rows,), float(w), device=device), n=h, flip=flip)
+        mid = res["quantiles"].shape[-1] // 2
+        r = 0
+        for i in chunk:
+            T, F = len(contexts[i]), feats[i].shape[1]
+            target = {"x": res["x"][r], "fit": res["fit"][r]}
+            covs = [(np.concatenate([res["x"][r + 1 + c], feats[i][T:T + h, c]]),
+                     np.concatenate([res["fit"][r + 1 + c], res["quantiles"][r + 1 + c][:, mid]]))
+                    for c in range(F)]
+            r += 1 + F
+            shift, _ = RG.correction(target, covs, res["x"].shape[1], h)
+            if shift is not None:
+                shifts[i] = shift
+                used += 1
+    return shifts, used
 
 
 def _numbers(past, future, target, single: bool):
@@ -249,9 +306,10 @@ def main():
     ap.add_argument("--benchmark", default=FEV_BENCH, help="path or URL of a fev tasks file")
     ap.add_argument("--out", type=Path, required=True, help="CSV, one row per task (resumed)")
     ap.add_argument("--stack", choices=STACKS, default="ratein")
-    ap.add_argument("--covariates", choices=("none", "ridge"), default="none",
-                    help="ridge: known-future covariates through a per-series regression "
-                         "on the model's past errors")
+    ap.add_argument("--covariates", choices=("none", "ridge", "regress"), default="none",
+                    help="ridge: known-future covariates through a per-series regression on the "
+                         "model's errors over past windows; regress: on its next-patch errors "
+                         "over the whole context, against its own forecast of each covariate")
     ap.add_argument("--name", default=None, help="model name written in the results")
     ap.add_argument("--tasks", default="", help="comma-separated task names to keep")
     ap.add_argument("--limit", type=int, default=0, help="keep the first N tasks")
@@ -284,7 +342,7 @@ def main():
     else:
         model = from_pretrained(a.model).to(device).eval()
         name = a.name or (f"{Path(a.model).name}_{a.stack}"
-                          + ("_ridge" if a.covariates == "ridge" else ""))
+                          + ("" if a.covariates == "none" else f"_{a.covariates}"))
     tasks = fev.Benchmark.from_yaml(a.benchmark).tasks
     if a.tasks:
         keep = set(a.tasks.split(","))
