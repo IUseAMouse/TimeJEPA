@@ -17,11 +17,14 @@ are then forecast with those weights. The cycle length that sets the rate is the
 declared seasonality when it has one (above 1), the default cycle of the frequency
 otherwise (timejepa.data.frequency): metadata of the task, never its values.
 
-`--graft <checkpoint of train_graft.py>` evaluates the conditioned model instead: the
-rows of an item (its targets, its covariates known in advance, its covariates known up to
-the cutoff) are read together, with the flip on the targets (no RateIN on items yet). With `--covariates
-regress` as well, the in-context regression goes on top of the graft: fitted on the errors
-the grafted model still makes over the context, added to its forecast.
+A model trained to read items (an export of train_trunk.py) reads them instead: the rows
+of an item (its targets, its covariates known in advance, its covariates known up to the
+cutoff) together, with the flip on the targets (no RateIN on items yet); `--alone` has it
+forecast every series by itself, with the stack, as a model that does not read items.
+`--graft <checkpoint of train_graft.py>` puts a graft on the published trunk given as
+--model and reads items the same way. With `--covariates regress` as well, the in-context
+regression goes on top: fitted on the errors the model still makes over the context, added
+to its forecast.
 
 The output is one row per task in fev's own format (Task.evaluation_summary), so
 fev.leaderboard and the result files of the fev repository compare with it directly. A task
@@ -351,6 +354,17 @@ def task_key(task) -> str:
     return task.task_name or task.dataset_config or task.dataset_path
 
 
+def load_model(model: str, graft: Optional[str] = None, alone: bool = False):
+    """(model, whether it reads items whole): a release or an export directory, under a
+    graft when one is given. A model that reads items does so unless `alone`."""
+    if graft:
+        from timessm.conditioned import load_grafted
+        return load_grafted(model, graft), True
+    from timessm import from_pretrained
+    net = from_pretrained(model)
+    return net, hasattr(net, "forecast_items") and not alone
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--model", required=True, help="a Hugging Face id or an export directory")
@@ -370,6 +384,8 @@ def main():
     ap.add_argument("--graft", default=None,
                     help="a graft checkpoint of train_graft.py: items read whole by the "
                          "conditioned model, --model being its published trunk")
+    ap.add_argument("--alone", action="store_true",
+                    help="a model that reads items forecasts every series by itself, with the stack")
     ap.add_argument("--only-covariates", action="store_true",
                     help="keep the tasks that have covariates, known in advance or not")
     ap.add_argument("--only-known", action="store_true",
@@ -383,18 +399,13 @@ def main():
 
     import fev
     import pandas as pd
-    from timessm import from_pretrained
 
     device = torch.device(a.device)
-    if a.graft:
-        from timessm.conditioned import load_grafted
-        model = load_grafted(a.model, a.graft).to(device)
-        name = a.name or (f"{Path(a.model).name}_graft_{Path(a.graft).stem}"
-                          + ("_regress" if a.covariates == "regress" else ""))
-    else:
-        model = from_pretrained(a.model).to(device).eval()
-        name = a.name or (f"{Path(a.model).name}_{a.stack}"
-                          + ("" if a.covariates == "none" else f"_{a.covariates}"))
+    model, items = load_model(a.model, a.graft, a.alone)
+    model = model.to(device).eval()
+    how = f"graft_{Path(a.graft).stem}" if a.graft else "items" if items else a.stack
+    name = a.name or (f"{Path(a.model).name}_{how}"
+                      + ("" if a.covariates == "none" else f"_{a.covariates}"))
     tasks = fev.Benchmark.from_yaml(a.benchmark).tasks
     if a.tasks:
         keep = set(a.tasks.split(","))
@@ -415,7 +426,7 @@ def main():
         if key in done:
             continue
         t0 = time.monotonic()
-        if a.graft:
+        if items:
             predictions, info = predict_task_items(model, task, device, a.batch_size,
                                                    flip=a.stack != "raw",
                                                    regress=a.covariates == "regress")
