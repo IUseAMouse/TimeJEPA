@@ -49,3 +49,36 @@ def test_a_forecast_stays_within_what_its_context_shows():
     np.testing.assert_array_equal(EF.in_support(fan, signed, "floor,round"), np.round(fan))
     np.testing.assert_array_equal(EF.in_support(fan, level, "floor,round"), np.maximum(fan, 0.0))
     np.testing.assert_array_equal(EF.in_support(fan, np.array([np.nan]), "floor,round"), fan)
+
+
+def test_rates_given_are_read_evenly_and_nothing_is_fitted(monkeypatch):
+    import types
+    import numpy as np
+    seen = {}
+
+    class Rows(list):
+        def with_format(self, _):
+            return self
+
+    class Window:
+        target_columns = ["target"]
+
+    class Task:
+        horizon, freq, seasonality, known_dynamic_columns, quantile_levels = 2, "W", 1, [], list(EF.LEVELS)
+        def load_full_dataset(self): pass
+        def iter_windows(self): return [Window()]
+
+    past = Rows([{"target": np.arange(40.0)}])
+    monkeypatch.setitem(sys.modules, "fev", types.SimpleNamespace(
+        convert_input_data=lambda *a, **k: (past, past),
+        utils=types.SimpleNamespace(combine_univariate_predictions_to_multivariate=lambda d, target_columns: d)))
+    monkeypatch.setitem(sys.modules, "datasets", types.SimpleNamespace(
+        Dataset=types.SimpleNamespace(from_dict=lambda columns: columns)))
+    monkeypatch.setattr(EF.SF, "mixture_weights", lambda *a, **k: pytest.fail("fitted"))
+
+    def forecast(model, contexts, h, season, weights, device, batch_size, flip=True):
+        seen.update(weights=weights)
+        return [np.ones((h, len(EF.LEVELS)))] * len(contexts)
+    monkeypatch.setattr(EF.SF, "forecast", forecast)
+    _, info = EF.predict_task(None, Task(), "ratein", "cpu", 8, rates=[1.0, 0.5, 0.25])
+    assert seen["weights"] == {1.0: 1 / 3, 0.5: 1 / 3, 0.25: 1 / 3} and info["forecasts"] == 1

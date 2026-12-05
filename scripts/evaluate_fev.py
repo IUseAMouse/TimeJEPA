@@ -26,6 +26,11 @@ forecast every series by itself, with the stack, as a model that does not read i
 regression goes on top: fitted on the errors the model still makes over the context, added
 to its forecast.
 
+`--rates 1,0.5,0.25` reads every series at each of these rates (0.5: on a grid twice as fine,
+as RateIN resamples it) and averages the forecasts evenly. Nothing is fitted: the weights of
+the RateIN mixture come from the first window, and a series of fifty points gives it little
+to fit them on. For the series read alone (not yet for the items read whole).
+
 `--support floor,round` keeps a forecast within what the context of its series shows: nothing
 below 0 for a series that never was, whole values for a series of whole values. Off by
 default: the published stack does neither.
@@ -45,7 +50,7 @@ import os
 import sys
 import time
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Optional, Sequence
 
 import numpy as np
 import torch
@@ -106,8 +111,9 @@ def in_support(fan: np.ndarray, context: np.ndarray, support: str) -> np.ndarray
 
 
 def predict_task(model, task, stack: str, device, batch_size: int, covariates: str = "none",
-                 selection_series: int = 0, support: str = ""):
-    """Predictions for every window of a fev task, and what the run did (weights, counts)."""
+                 selection_series: int = 0, support: str = "", rates: Sequence[float] = ()):
+    """Predictions for every window of a fev task, and what the run did (weights, counts).
+    `rates`: every series read at each of these rates, the forecasts averaged evenly."""
     import datasets
     import fev
 
@@ -115,6 +121,9 @@ def predict_task(model, task, stack: str, device, batch_size: int, covariates: s
     h = task.horizon
     season = season_of(task.freq, task.seasonality)
     weights, info, fallbacks, n_series, corrected = None, {"season": season}, 0, 0, 0
+    if rates:
+        weights = dict.fromkeys(rates, 1.0 / len(rates))
+        info["weights"] = {str(k): round(w, 4) for k, w in weights.items()}
     known = list(task.known_dynamic_columns) if covariates in ("ridge", "regress") else []
     mid = len(LEVELS) // 2
 
@@ -129,7 +138,7 @@ def predict_task(model, task, stack: str, device, batch_size: int, covariates: s
         past, future = fev.convert_input_data(window, adapter="datasets", as_univariate=True)
         rows = list(past.with_format("numpy"))
         contexts = [np.asarray(row["target"], dtype=np.float32) for row in rows]
-        if index == 0 and stack == "ratein":
+        if index == 0 and stack == "ratein" and not rates:
             # The first window has the earliest cutoff: nothing a later window scores is in it.
             weights, diag = SF.mixture_weights(model, contexts, h, season, device, batch_size,
                                                max_series=selection_series)
@@ -408,6 +417,9 @@ def main():
                     help="keep the tasks that have covariates, known in advance or not")
     ap.add_argument("--only-known", action="store_true",
                     help="keep the tasks that have covariates known in advance")
+    ap.add_argument("--rates", default="",
+                    help="comma-separated rates (1 the series as it is, 0.5 twice as fine): every "
+                         "series is read at each and the forecasts averaged evenly, nothing fitted")
     ap.add_argument("--support", default="",
                     help="floor, round or floor,round: a series never negative is not forecast "
                          "below 0, a series of whole values is forecast in whole values")
@@ -454,7 +466,8 @@ def main():
                                                    support=a.support)
         else:
             predictions, info = predict_task(model, task, a.stack, device, a.batch_size,
-                                             a.covariates, a.selection_series, a.support)
+                                             a.covariates, a.selection_series, a.support,
+                                             [float(k) for k in a.rates.split(",") if k])
         seconds = time.monotonic() - t0
         summary = task.evaluation_summary(
             predictions, model_name=name, inference_time_s=seconds,
