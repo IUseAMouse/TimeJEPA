@@ -26,6 +26,10 @@ forecast every series by itself, with the stack, as a model that does not read i
 regression goes on top: fitted on the errors the model still makes over the context, added
 to its forecast.
 
+`--support floor,round` keeps a forecast within what the context of its series shows: nothing
+below 0 for a series that never was, whole values for a series of whole values. Off by
+default: the published stack does neither.
+
 The output is one row per task in fev's own format (Task.evaluation_summary), so
 fev.leaderboard and the result files of the fev repository compare with it directly. A task
 already in the output file is skipped: an interrupted run resumes where it stopped.
@@ -89,8 +93,20 @@ def last_value(context: np.ndarray, h: int, q: int) -> np.ndarray:
     return np.full((h, q), seen[-1] if seen.size else 0.0, dtype=np.float64)
 
 
+def in_support(fan: np.ndarray, context: np.ndarray, support: str) -> np.ndarray:
+    """A fan [h, levels] kept within what the context of its series shows (`--support`):
+    with "floor", nothing below 0 for a series that never was; with "round", whole values
+    for a series of whole values."""
+    seen = context[np.isfinite(context)]
+    if "floor" in support and seen.size and seen.min() >= 0:
+        fan = np.maximum(fan, 0.0)
+    if "round" in support and seen.size and (seen == np.round(seen)).all():
+        fan = np.round(fan)
+    return fan
+
+
 def predict_task(model, task, stack: str, device, batch_size: int, covariates: str = "none",
-                 selection_series: int = 0):
+                 selection_series: int = 0, support: str = ""):
     """Predictions for every window of a fev task, and what the run did (weights, counts)."""
     import datasets
     import fev
@@ -141,6 +157,7 @@ def predict_task(model, task, stack: str, device, batch_size: int, covariates: s
             elif shift is not None and np.isfinite(shift).all():
                 fan = fan + shift[:, None]
             n_series += 1
+            fan = in_support(fan, context, support)
             columns["predictions"].append(fan[:, len(LEVELS) // 2].astype(np.float64))
             out = at_levels(fan, task.quantile_levels)
             for j, q in enumerate(task.quantile_levels):
@@ -270,7 +287,7 @@ def items_regress(model, x, fut, roles, w, h: int, quants: np.ndarray, flip: boo
 
 
 def predict_task_items(model, task, device, batch_rows: int, flip: bool = True,
-                       regress: bool = False):
+                       regress: bool = False, support: str = ""):
     """Predictions of a conditioned model for every window of a fev task: each item read
     whole (targets, known and past covariates). `regress`: the in-context regression on the
     rows given in advance, on top (items_regress)."""
@@ -341,6 +358,7 @@ def predict_task_items(model, task, device, batch_rows: int, flip: bool = True,
                     one = last_value(rows[k], h, q_out)
                     info["fallbacks"] += 1
                 info["forecasts"] += 1
+                one = in_support(one, rows[k], support)
                 columns[c]["predictions"].append(one[:, q_out // 2])
                 out = at_levels(one, task.quantile_levels)
                 for m, q in enumerate(task.quantile_levels):
@@ -390,6 +408,9 @@ def main():
                     help="keep the tasks that have covariates, known in advance or not")
     ap.add_argument("--only-known", action="store_true",
                     help="keep the tasks that have covariates known in advance")
+    ap.add_argument("--support", default="",
+                    help="floor, round or floor,round: a series never negative is not forecast "
+                         "below 0, a series of whole values is forecast in whole values")
     ap.add_argument("--batch-size", type=int, default=64)
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     a = ap.parse_args()
@@ -429,16 +450,17 @@ def main():
         if items:
             predictions, info = predict_task_items(model, task, device, a.batch_size,
                                                    flip=a.stack != "raw",
-                                                   regress=a.covariates == "regress")
+                                                   regress=a.covariates == "regress",
+                                                   support=a.support)
         else:
             predictions, info = predict_task(model, task, a.stack, device, a.batch_size,
-                                             a.covariates, a.selection_series)
+                                             a.covariates, a.selection_series, a.support)
         seconds = time.monotonic() - t0
         summary = task.evaluation_summary(
             predictions, model_name=name, inference_time_s=seconds,
             trained_on_this_dataset=False,
             extra_info={"stack": a.stack, "covariates": a.covariates,
-                        "stack_info": json.dumps(info)})
+                        "stack_info": json.dumps({**info, "support": a.support})})
         summary["task_name"] = key
         pd.DataFrame([summary]).to_csv(a.out, mode="a", header=not a.out.exists(), index=False)
         logger.info(f"[{i + 1}/{len(tasks)}] {key}: {task.eval_metric} {summary['test_error']:.4f} "
