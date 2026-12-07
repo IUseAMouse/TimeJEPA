@@ -51,6 +51,16 @@ def test_a_forecast_stays_within_what_its_context_shows():
     np.testing.assert_array_equal(EF.in_support(fan, np.array([np.nan]), "floor,round"), fan)
 
 
+def test_a_series_that_opens_on_zeros_is_read_from_its_first_value():
+    import numpy as np
+    late = np.array([0.0, np.nan, 0.0, 4.0, 0.0, 2.0], dtype=np.float32)
+    np.testing.assert_array_equal(EF.from_start(late, "floor,round"), late)
+    np.testing.assert_array_equal(EF.from_start(late, "floor,start"), [np.nan, np.nan, np.nan, 4.0, 0.0, 2.0])
+    assert np.isfinite(late[0])                                     # the series given is left as it was
+    for same in (np.zeros(4, np.float32), np.array([3.0, 0.0, 0.0], np.float32), np.array([np.nan, 1.0], np.float32)):
+        np.testing.assert_array_equal(EF.from_start(same, "start"), same)
+
+
 def test_rates_given_are_read_evenly_and_nothing_is_fitted(monkeypatch):
     import types
     import numpy as np

@@ -32,8 +32,9 @@ the RateIN mixture come from the first window, and a series of fifty points give
 to fit them on. For the series read alone (not yet for the items read whole).
 
 `--support floor,round` keeps a forecast within what the context of its series shows: nothing
-below 0 for a series that never was, whole values for a series of whole values. Off by
-default: the published stack does neither.
+below 0 for a series that never was, whole values for a series of whole values. With `start`
+too, a series that opens on a run of zeros is read from its first value. Off by default: the
+published stack does none of these.
 
 The output is one row per task in fev's own format (Task.evaluation_summary), so
 fev.leaderboard and the result files of the fev repository compare with it directly. A task
@@ -110,6 +111,18 @@ def in_support(fan: np.ndarray, context: np.ndarray, support: str) -> np.ndarray
     return fan
 
 
+def from_start(series: np.ndarray, support: str) -> np.ndarray:
+    """With "start" in `support`, a series that opens on a run of zeros is read from its first
+    value on: what stands before is given as missing (a shop not open yet, a product not
+    sold yet), as a shorter series would be."""
+    live = np.flatnonzero(np.isfinite(series) & (series != 0))
+    if "start" not in support or not live.size or live[0] == 0:
+        return series
+    series = series.copy()
+    series[:live[0]] = np.nan
+    return series
+
+
 def predict_task(model, task, stack: str, device, batch_size: int, covariates: str = "none",
                  selection_series: int = 0, support: str = "", rates: Sequence[float] = ()):
     """Predictions for every window of a fev task, and what the run did (weights, counts).
@@ -137,7 +150,7 @@ def predict_task(model, task, stack: str, device, batch_size: int, covariates: s
     for index, window in enumerate(task.iter_windows()):
         past, future = fev.convert_input_data(window, adapter="datasets", as_univariate=True)
         rows = list(past.with_format("numpy"))
-        contexts = [np.asarray(row["target"], dtype=np.float32) for row in rows]
+        contexts = [from_start(np.asarray(row["target"], dtype=np.float32), support) for row in rows]
         if index == 0 and stack == "ratein" and not rates:
             # The first window has the earliest cutoff: nothing a later window scores is in it.
             weights, diag = SF.mixture_weights(model, contexts, h, season, device, batch_size,
@@ -321,7 +334,7 @@ def predict_task_items(model, task, device, batch_rows: int, flip: bool = True,
         info["rows_per_item"] = len(roles)
         items = []
         for row, nxt in zip(past.with_format("numpy"), future.with_format("numpy")):
-            ys = [np.asarray(row[c], dtype=np.float32).ravel() for c in targets]
+            ys = [from_start(np.asarray(row[c], dtype=np.float32).ravel(), support) for c in targets]
             rows, ahead = list(ys), [np.full(h, np.nan, np.float32)] * len(targets)
             for c in known:
                 ctx, fut = _numbers(row[c], nxt[c], ys[0], len(targets) == 1)
@@ -421,8 +434,9 @@ def main():
                     help="comma-separated rates (1 the series as it is, 0.5 twice as fine): every "
                          "series is read at each and the forecasts averaged evenly, nothing fitted")
     ap.add_argument("--support", default="",
-                    help="floor, round or floor,round: a series never negative is not forecast "
-                         "below 0, a series of whole values is forecast in whole values")
+                    help="floor, round, start, joined by commas: a series never negative is not "
+                         "forecast below 0, a series of whole values is forecast in whole values, "
+                         "a series that opens on zeros is read from its first value")
     ap.add_argument("--batch-size", type=int, default=64)
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     a = ap.parse_args()
