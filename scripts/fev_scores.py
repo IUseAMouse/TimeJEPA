@@ -15,7 +15,8 @@ Tasks one of our entries lacks are reported and left out of every score of the t
 that all rows are compared on the same tasks.
 
 Our own entries follow the same rule on the tasks of OURS_TRAINED_ON (the ERCOT loads, whose
-measurements were in every training corpus so far).
+measurements were in the training corpus of the published 10M), but those named FROM_ZERO*
+(the trunks, trained from zero on a corpus that does not hold them).
 
 `--exposed` lists tasks to leave out in a second table: datasets our checkpoints were not
 trained on but were selected with (the held-out dev subsets of the corpus).
@@ -38,12 +39,15 @@ DEV_EXPOSED = ("favorita_stores_1D", "favorita_stores_1M", "favorita_stores_1W",
                "proenfo_gfc17")
 
 
-# fev-bench tasks whose measurements were in the training corpus of every TimeSSM checkpoint
-# so far: the corpus held the hourly demand of the Texas grid's weather zones as the US EIA
+# fev-bench tasks whose measurements were in the training corpus of the published 10M and of
+# what is built on it: corpora v8 to v10 held the hourly demand of the Texas grid's weather zones as the US EIA
 # publishes it (EIA-930, from May 2019), the quantity the ERCOT tasks score up to August 2021
 # (not the same file: the two differ by 1 to 2 % on the large zones, correlation 0.995). Our
 # error there is replaced by Chronos-Bolt's, fev's rule for a model trained on a task's data.
 OURS_TRAINED_ON = ("ercot_1H", "ercot_1D", "ercot_1W", "ercot_1M")
+# The trunks start from zero on corpora v13 and later, built without the Texas grid (no series of
+# its loads is found in them by a search for exact copies): their entries keep their own error.
+FROM_ZERO = "trunk"
 
 
 def _columns(value) -> list:
@@ -64,7 +68,7 @@ def load_ours(spec: str) -> pd.DataFrame:
     parts = [pd.read_csv(f) for f in files.split("+")]
     df = pd.concat(parts, ignore_index=True).drop_duplicates("task_name", keep="last")
     df["entry"] = name or Path(files.split("+")[0]).stem
-    df["trained_on_this_dataset"] = df["task_name"].isin(OURS_TRAINED_ON)
+    df["trained_on_this_dataset"] = df["task_name"].isin(OURS_TRAINED_ON) & (not df["entry"].iloc[0].startswith(FROM_ZERO))
     return df
 
 
