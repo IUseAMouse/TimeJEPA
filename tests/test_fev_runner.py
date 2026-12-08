@@ -81,6 +81,20 @@ def test_a_series_that_never_falls_is_read_by_its_steps():
     assert EF.to_level(fan, None) is fan
 
 
+def test_the_calendar_of_an_item_is_the_one_the_trunk_is_trained_beside():
+    import numpy as np
+    from timessm.corpus import calendar
+    days = np.arange("2024-12-28", "2025-01-11", dtype="datetime64[D]").astype("datetime64[ns]")
+    past, ahead = EF.calendar_rows(days[:10], days[10:])
+    assert len(past) == len(ahead) == 2 and past[0].shape == (10,) and ahead[0].shape == (4,)     # week and year
+    seconds = days.astype("datetime64[s]").astype(np.float64)
+    np.testing.assert_array_equal(np.concatenate([past, ahead], 1), calendar(seconds, 86400.0))
+    assert past[0][2] == 0.0 and past[1][4] == 0.0                     # Monday 30 December, 1 January
+    hours = np.arange("2025-03-01T00", "2025-03-03T00", dtype="datetime64[h]")
+    months = np.arange("2020-01", "2024-01", dtype="datetime64[M]")
+    assert len(EF.calendar_rows(hours[:40], hours[40:])[0]) == 3 and len(EF.calendar_rows(months[:36], months[36:])[0]) == 1
+
+
 def test_rates_given_are_read_evenly_and_nothing_is_fitted(monkeypatch):
     import types
     import numpy as np

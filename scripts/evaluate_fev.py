@@ -37,6 +37,10 @@ too, a series that opens on a run of zeros is read from its first value; with `s
 that never falls (a running total) is read by its steps and its fan summed from its last value.
 Off by default: the published stack does none of these.
 
+`--calendar` gives a model that reads items the calendar of each item's dates, as rows known in
+advance: where each instant stands in its day, its week and its year, the rows the trunk is
+trained beside (timessm.corpus.calendar). Off by default.
+
 The output is one row per task in fev's own format (Task.evaluation_summary), so
 fev.leaderboard and the result files of the fev repository compare with it directly. A task
 already in the output file is skipped: an interrupted run resumes where it stopped.
@@ -331,11 +335,24 @@ def items_regress(model, x, fut, roles, w, h: int, quants: np.ndarray, flip: boo
     return out, used
 
 
+def calendar_rows(past, future):
+    """The calendar of the dates of an item, as the trunk is shown it in training
+    (timessm.corpus.calendar: where each instant stands in its day, its week and its year, a
+    row per cycle that holds two steps): the rows over the history, then over the horizon."""
+    import pandas as pd
+    from timessm.corpus import calendar
+    past, future = np.asarray(past).ravel(), np.asarray(future).ravel()
+    t = pd.DatetimeIndex(np.concatenate([past, future])).as_unit("s").asi8.astype(np.float64)
+    rows = calendar(t, float(np.median(np.diff(t))))
+    return list(rows[:, :len(past)]), list(rows[:, len(past):])
+
+
 def predict_task_items(model, task, device, batch_rows: int, flip: bool = True,
-                       regress: bool = False, support: str = ""):
+                       regress: bool = False, support: str = "", calendar: bool = False):
     """Predictions of a conditioned model for every window of a fev task: each item read
     whole (targets, known and past covariates). `regress`: the in-context regression on the
-    rows given in advance, on top (items_regress)."""
+    rows given in advance, on top (items_regress). `calendar`: the calendar of its dates is
+    read beside each item, as rows known in advance (calendar_rows)."""
     import datasets
     from timessm.conditioned import KNOWN
     from timessm.patched import PAST_COVARIATE, TARGET
@@ -354,7 +371,6 @@ def predict_task_items(model, task, device, batch_rows: int, flip: bool = True,
         targets = list(window.target_columns)
         known, before = list(window.known_dynamic_columns), list(window.past_dynamic_columns)
         roles = [TARGET] * len(targets) + [KNOWN] * len(known) + [PAST_COVARIATE] * len(before)
-        info["rows_per_item"] = len(roles)
         items = []
         for row, nxt in zip(past.with_format("numpy"), future.with_format("numpy")):
             ys, bases = zip(*(as_steps(from_start(np.asarray(row[c], dtype=np.float32).ravel(), support),
@@ -367,7 +383,12 @@ def predict_task_items(model, task, device, batch_rows: int, flip: bool = True,
             for c in before:
                 rows.append(_numbers(row[c], None, ys[0], len(targets) == 1)[0])
                 ahead.append(np.full(h, np.nan, np.float32))
+            if calendar:
+                dated = calendar_rows(row[task.timestamp_column], nxt[task.timestamp_column])
+                rows, ahead = rows + dated[0], ahead + dated[1]
             items.append((np.stack(rows)[:, -max_len:], np.stack(ahead), bases))
+        roles += [KNOWN] * (len(items[0][0]) - len(roles))
+        info["rows_per_item"] = len(roles)
         fans = [None] * len(items)
         size = max(1, batch_rows // len(roles))
         order = sorted(range(len(items)), key=lambda i: items[i][0].shape[1])
@@ -463,6 +484,9 @@ def main():
                          "not forecast below 0, a series of whole values is forecast in whole values, "
                          "a series that opens on zeros is read from its first value, a series that "
                          "never falls is read by its steps")
+    ap.add_argument("--calendar", action="store_true",
+                    help="a model that reads items is given the calendar of each item's dates (where "
+                         "each instant stands in its day, its week and its year) as rows known in advance")
     ap.add_argument("--batch-size", type=int, default=64)
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     a = ap.parse_args()
@@ -503,7 +527,7 @@ def main():
             predictions, info = predict_task_items(model, task, device, a.batch_size,
                                                    flip=a.stack != "raw",
                                                    regress=a.covariates == "regress",
-                                                   support=a.support)
+                                                   support=a.support, calendar=a.calendar)
         else:
             predictions, info = predict_task(model, task, a.stack, device, a.batch_size,
                                              a.covariates, a.selection_series, a.support,
