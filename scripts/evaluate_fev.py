@@ -38,7 +38,9 @@ that never falls (a running total) is read by its steps and its fan summed from 
 with `shut`, an item read whole is forecast at 0 where a flag known in advance takes a value under
 which its target was always 0 (a shop said closed); with `rest`, a series that stands at its lowest
 value on a hundredth of its steps or more is not forecast below it, nor above its highest value
-likewise. Off by default: the published stack does none of these.
+likewise; with `level`, the rows of an item read whole are given to the model with what stands before
+their last 2,048 steps brought, block by block, to the level and spread of those steps (levelled).
+Off by default: the published stack does none of these.
 
 `--calendar` gives a model that reads items the calendar of each item's dates, as rows known in
 advance: where each instant stands in its day, its week and its year, the rows the trunk is
@@ -119,24 +121,56 @@ def last_value(context: np.ndarray, h: int, q: int) -> np.ndarray:
 
 
 REST = 0.01             # the share of its steps a series stands at its lowest (highest) value for it to rest there
+LEVEL = 2048            # the steps of a block of --support level
+
+
+def rests(seen: np.ndarray) -> tuple:
+    """Whether a series (its observed values) rests at its lowest value, and at its highest: it stood
+    there on REST of its steps or more, 8 at least."""
+    if not seen.size or seen.min() == seen.max():
+        return False, False
+    need = max(8, REST * seen.size)
+    return (seen == seen.min()).sum() >= need, (seen == seen.max()).sum() >= need
+
+
+def levelled(rows: np.ndarray, support: str) -> np.ndarray:
+    """With "level" in `support`, the rows [V, T] of an item as the model is given them: what stands
+    before the last LEVEL steps of a row is brought, block of LEVEL steps by block from its end, to
+    the mean and deviation of those last steps. A level and a spread that drift along a long context
+    are then read as those of its end; the shapes within a block, and what ties the rows there, are
+    kept. The oldest block holds what is left, half a block at least. A row that rests at its lowest
+    or highest value is left as it is (its floor would move), and so is a block without two values."""
+    if "level" not in support or rows.shape[1] < LEVEL + LEVEL // 2:
+        return rows
+    out = rows.astype(np.float64)
+    for r in out:
+        near = r[-LEVEL:][np.isfinite(r[-LEVEL:])]
+        if near.size < 2 or near.std() == 0 or any(rests(r[np.isfinite(r)])):
+            continue
+        end = len(r) - LEVEL
+        while end >= LEVEL // 2:
+            start = end - LEVEL if end - LEVEL >= LEVEL // 2 else 0
+            part = r[start:end]
+            seen = np.isfinite(part)
+            if seen.sum() > 1 and part[seen].std() > 0:
+                part[seen] = (part[seen] - part[seen].mean()) / part[seen].std() * near.std() + near.mean()
+            end = start
+    return out.astype(np.float32)
 
 
 def in_support(fan: np.ndarray, context: np.ndarray, support: str) -> np.ndarray:
     """A fan [h, levels] kept within what the context of its series shows (`--support`):
     with "floor", nothing below 0 for a series that never was; with "round", whole values
     for a series of whole values; with "rest", nothing below the lowest value of a series
-    that stood at it on REST of its steps or more (8 at least: the 0 of a series shifted and
-    scaled, an idle level), and nothing above its highest value likewise (a cap)."""
+    that rests there (rests: the 0 of a series shifted and scaled, an idle level), and nothing
+    above its highest value likewise (a cap)."""
     seen = context[np.isfinite(context)]
     if "floor" in support and seen.size and seen.min() >= 0:
         fan = np.maximum(fan, 0.0)
-    if "rest" in support and seen.size:
-        lo, hi = seen.min(), seen.max()
-        need = max(8, REST * seen.size)
-        if lo < hi and (seen == lo).sum() >= need:
-            fan = np.maximum(fan, lo)
-        if lo < hi and (seen == hi).sum() >= need:
-            fan = np.minimum(fan, hi)
+    if "rest" in support:
+        low, high = rests(seen)
+        fan = np.maximum(fan, seen.min()) if low else fan
+        fan = np.minimum(fan, seen.max()) if high else fan
     if "round" in support and seen.size and (seen == np.round(seen)).all():
         fan = np.round(fan)
     return fan
@@ -523,7 +557,7 @@ def predict_task_items(model, task, device, batch_rows: int, flip: bool = True,
             width = max(items[i][0].shape[1] for i in chunk)
             x = np.full((len(chunk), len(roles), width), np.nan, dtype=np.float32)
             for b, i in enumerate(chunk):
-                x[b, :, width - items[i][0].shape[1]:] = items[i][0]
+                x[b, :, width - items[i][0].shape[1]:] = levelled(items[i][0], support)
             x = torch.from_numpy(x).to(device)
             fut = torch.from_numpy(np.stack([items[i][1] for i in chunk])).to(device)
             w = torch.full((len(chunk),), float(w_item), device=device)
@@ -616,12 +650,13 @@ def main():
                     help="comma-separated rates (1 the series as it is, 0.5 twice as fine): every "
                          "series is read at each and the forecasts averaged evenly, nothing fitted")
     ap.add_argument("--support", default="",
-                    help="floor, round, start, steps, shut, rest, joined by commas: a series never negative "
+                    help="floor, round, start, steps, shut, rest, level, joined by commas: a series never negative "
                          "is not forecast below 0, a series of whole values is forecast in whole values, "
                          "a series that opens on zeros is read from its first value, a series that "
                          "never falls is read by its steps, an item is forecast at 0 where a known flag "
                          "takes a value under which its target was always 0, a series that rests at its "
-                         "lowest (highest) value is not forecast below (above) it")
+                         "lowest (highest) value is not forecast below (above) it, a long context is read "
+                         "block by block at the level and spread of its end")
     ap.add_argument("--cadence", default="season", choices=("season", "context", "held", "spread"),
                     help="the cadence a model that reads items is told: that of the task's season; "
                          "context: for each item the one, among it and coarser ones, under which the "

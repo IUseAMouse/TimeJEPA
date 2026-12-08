@@ -66,6 +66,30 @@ def test_a_series_that_rests_at_its_lowest_or_highest_value_is_not_forecast_beyo
         np.testing.assert_array_equal(EF.in_support(fan, series, support), fan)
 
 
+def test_a_long_context_is_given_block_by_block_at_the_level_and_spread_of_its_end():
+    import numpy as np
+    rng, B = np.random.default_rng(0), EF.LEVEL
+    T = 3 * B + B // 4                                                  # three blocks and a quarter: the oldest holds 1.25
+    drift = (rng.normal(size=T) * np.linspace(1, 4, T) + np.linspace(0, 30, T)).astype(np.float32)
+    idle = np.maximum(drift - 20, 0)                                    # rests at 0 over its first half
+    gaps = drift.copy()
+    gaps[100:300] = np.nan
+    rows = np.stack([drift, idle, gaps])
+    np.testing.assert_array_equal(EF.levelled(rows, "floor,rest"), rows)
+    np.testing.assert_array_equal(EF.levelled(rows[:, -B - 10:], "level"), rows[:, -B - 10:])      # too short to hold a block before its last
+    out = EF.levelled(rows, "level")
+    assert out.dtype == np.float32 and out.shape == rows.shape
+    np.testing.assert_array_equal(out[:, -B:], rows[:, -B:])
+    np.testing.assert_array_equal(out[1], idle)
+    near = drift[-B:].astype(np.float64)
+    for lo, hi in ((0, B + B // 4), (B + B // 4, 2 * B + B // 4)):
+        np.testing.assert_allclose([out[0, lo:hi].mean(), out[0, lo:hi].std()], [near.mean(), near.std()], rtol=1e-4)
+        # Within a block the shape is kept: the same series up to a level and a gain.
+        assert np.corrcoef(out[0, lo:hi], drift[lo:hi])[0, 1] > 0.9999
+    np.testing.assert_array_equal(np.isfinite(out[2]), np.isfinite(gaps))
+    np.testing.assert_allclose(np.nanmean(out[2, :B + B // 4]), near.mean(), rtol=1e-4)
+
+
 def test_a_series_that_opens_on_zeros_is_read_from_its_first_value():
     import numpy as np
     late = np.array([0.0, np.nan, 0.0, 4.0, 0.0, 2.0], dtype=np.float32)
