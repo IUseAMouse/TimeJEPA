@@ -81,6 +81,27 @@ def test_a_series_that_never_falls_is_read_by_its_steps():
     assert EF.to_level(fan, None) is fan
 
 
+def test_a_flag_under_which_the_target_was_always_zero_shuts_its_forecast():
+    import numpy as np
+    rng = np.random.default_rng(0)
+    open_ = np.ones(60, dtype=np.float32)
+    open_[[3, 10, 17, 24, 40]] = 0.0
+    sales = np.where(open_ == 1, rng.uniform(50, 90, 60), 0.0).astype(np.float32)
+    ahead, fan = np.array([1.0, 0.0, 1.0, 0.0], dtype=np.float32), np.full((4, 3), 70.0) + np.arange(3)
+    got = EF.shut(fan, sales, [(open_, ahead)], "floor,shut")
+    np.testing.assert_array_equal(got[[1, 3]], 0.0)
+    np.testing.assert_array_equal(got[[0, 2]], fan[[0, 2]])
+    # Not asked for; a flag under which the target sold once; fewer than 4 closed steps; a target that is 0 on
+    # many of its open steps as well; a measure (more than 16 values): the fan stays.
+    sold, few, idle = sales.copy(), open_.copy(), sales.copy()
+    sold[17], few[[17, 24, 40]] = 5.0, 1.0
+    idle[::3] = 0.0
+    measure = rng.normal(size=60).astype(np.float32)
+    for target, flag, support in ((sales, open_, "floor,round"), (sold, open_, "shut"), (np.where(few == 1, sales, 0), few, "shut"),
+                                  (idle, open_, "shut"), (sales, measure, "shut")):
+        np.testing.assert_array_equal(EF.shut(fan, target.astype(np.float32), [(flag, ahead)], support), fan)
+
+
 def test_the_calendar_of_an_item_is_the_one_the_trunk_is_trained_beside():
     import numpy as np
     from timessm.corpus import calendar

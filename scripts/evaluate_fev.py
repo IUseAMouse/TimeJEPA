@@ -34,8 +34,10 @@ to fit them on. For the series read alone (not yet for the items read whole).
 `--support floor,round` keeps a forecast within what the context of its series shows: nothing
 below 0 for a series that never was, whole values for a series of whole values. With `start`
 too, a series that opens on a run of zeros is read from its first value; with `steps`, a series
-that never falls (a running total) is read by its steps and its fan summed from its last value.
-Off by default: the published stack does none of these.
+that never falls (a running total) is read by its steps and its fan summed from its last value;
+with `shut`, an item read whole is forecast at 0 where a flag known in advance takes a value under
+which its target was always 0 (a shop said closed). Off by default: the published stack does none
+of these.
 
 `--calendar` gives a model that reads items the calendar of each item's dates, as rows known in
 advance: where each instant stands in its day, its week and its year, the rows the trunk is
@@ -147,6 +149,26 @@ def to_level(fan: np.ndarray, base: Optional[float]) -> np.ndarray:
     """The fan [h, levels] of the steps of a series as that of the series, from its last value
     `base`: each level summed over the steps, as if they missed their forecasts together."""
     return fan if base is None else base + np.cumsum(fan, axis=0)
+
+
+def shut(fan: np.ndarray, target: np.ndarray, flags, support: str) -> np.ndarray:
+    """With "shut" in `support`, a fan [h, levels] is 0 where a row known in advance takes a
+    value under which its target was always 0: 4 steps of its history or more, the target
+    being 0 on less than a tenth of the other steps (a shop said closed). `flags`: (history,
+    horizon) of each such row; a row of more than 16 values is a measure, not a flag."""
+    seen = np.isfinite(target)
+    if "shut" not in support or not seen.any():
+        return fan
+    fan = fan.copy()
+    for past, ahead in flags:
+        values = np.unique(past[seen & np.isfinite(past)])
+        for v in values if len(values) <= 16 else ():
+            under = seen & (past == v)
+            rest = seen & ~under
+            if (under.sum() >= 4 and not target[under].any() and rest.any()
+                    and (target[rest] == 0).mean() < 0.1):
+                fan[ahead == v] = 0.0
+    return fan
 
 
 def predict_task(model, task, stack: str, device, batch_size: int, covariates: str = "none",
@@ -418,7 +440,8 @@ def predict_task_items(model, task, device, batch_rows: int, flip: bool = True,
                 fans[i] = quants[b]
         columns = {c: {"predictions": [], **{str(q): [] for q in task.quantile_levels}}
                    for c in targets}
-        for (rows, _, bases), fan in zip(items, fans):
+        said = range(len(targets), len(targets) + len(known))
+        for (rows, ahead, bases), fan in zip(items, fans):
             for k, c in enumerate(targets):
                 one = fan[k]
                 if not np.isfinite(one).all():
@@ -427,6 +450,8 @@ def predict_task_items(model, task, device, batch_rows: int, flip: bool = True,
                 info["forecasts"] += 1
                 info["steps"] = info.get("steps", 0) + (bases[k] is not None)
                 one = to_level(in_support(one, rows[k], support), bases[k])
+                if bases[k] is None:
+                    one = shut(one, rows[k], [(rows[r], ahead[r]) for r in said], support)
                 columns[c]["predictions"].append(one[:, q_out // 2])
                 out = at_levels(one, task.quantile_levels)
                 for m, q in enumerate(task.quantile_levels):
@@ -480,10 +505,11 @@ def main():
                     help="comma-separated rates (1 the series as it is, 0.5 twice as fine): every "
                          "series is read at each and the forecasts averaged evenly, nothing fitted")
     ap.add_argument("--support", default="",
-                    help="floor, round, start, steps, joined by commas: a series never negative is "
-                         "not forecast below 0, a series of whole values is forecast in whole values, "
+                    help="floor, round, start, steps, shut, joined by commas: a series never negative "
+                         "is not forecast below 0, a series of whole values is forecast in whole values, "
                          "a series that opens on zeros is read from its first value, a series that "
-                         "never falls is read by its steps")
+                         "never falls is read by its steps, an item is forecast at 0 where a known flag "
+                         "takes a value under which its target was always 0")
     ap.add_argument("--calendar", action="store_true",
                     help="a model that reads items is given the calendar of each item's dates (where "
                          "each instant stands in its day, its week and its year) as rows known in advance")
