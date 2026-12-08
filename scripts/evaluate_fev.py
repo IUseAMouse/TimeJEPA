@@ -503,7 +503,7 @@ def held_out_cadence(model, items, roles, w: float, h: int, size: int) -> float:
 
 def predict_task_items(model, task, device, batch_rows: int, flip: bool = True,
                        regress: bool = False, support: str = "", calendar: bool = False,
-                       cadence: str = "season"):
+                       cadence: str = "season", frames: Sequence[Optional[int]] = ()):
     """Predictions of a conditioned model for every window of a fev task: each item read
     whole (targets, known and past covariates). `regress`: the in-context regression on the
     rows given in advance, on top (items_regress). `calendar`: the calendar of its dates is
@@ -571,15 +571,19 @@ def predict_task_items(model, task, device, batch_rows: int, flip: bool = True,
             # "spread": the fans at the cadence of the task, half of it and twice it, averaged evenly.
             spread = [f for f in ((0.5, 1.0, 2.0) if cadence == "spread" else (1.0,))
                       if f == 1 or model.delta_range[0] <= w_item * f <= model.delta_range[1]]
+            # `frames`: the fans of the model under each window of its causal frame (None: its whole context), averaged evenly.
+            views = [(f, win) for f in spread for win in (frames or (getattr(model, "norm_window", None),))]
             quants = 0.0
             with torch.no_grad():
-                for f in spread:
+                for f, win in views:
+                    if frames:
+                        model.norm_window = win
                     one = model.forecast_items(x, n=h, w=f * w, roles=role_t, future=fut)["quantiles_denorm"].double()
                     if flip:
                         mirrored = model.forecast_items(torch.where(is_target, -x, x), n=h, w=f * w,
                                                         roles=role_t, future=fut)
                         one = 0.5 * (one - mirrored["quantiles_denorm"].double().flip(-1))
-                    quants = quants + one / len(spread)
+                    quants = quants + one / len(views)
             quants = quants[:, :len(targets)].cpu().numpy()
             if regress:
                 quants, used = items_regress(model, x, fut, role_t, w, h, quants, flip)
@@ -670,10 +674,11 @@ def main():
     ap.add_argument("--calendar", action="store_true",
                     help="a model that reads items is given the calendar of each item's dates (where "
                          "each instant stands in its day, its week and its year) as rows known in advance")
-    ap.add_argument("--norm-window", type=int, default=None,
+    ap.add_argument("--norm-window", default="",
                     help="steps the causal frame of a token of the model looks back over (a multiple of "
                          "its patch): a context longer than that is read in the frame of its end rather "
-                         "than of its whole; by default, all that precedes the token")
+                         "than of its whole; by default, all that precedes the token. Several, joined by "
+                         "commas (0: all that precedes): the forecasts under each are averaged evenly")
     ap.add_argument("--batch-size", type=int, default=64)
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     a = ap.parse_args()
@@ -687,10 +692,11 @@ def main():
     device = torch.device(a.device)
     model, items = load_model(a.model, a.graft, a.alone)
     model = model.to(device).eval()
-    if a.norm_window:
-        if not hasattr(model, "norm_window") or a.norm_window % model.patch:
-            ap.error("--norm-window needs a model whose causal frame takes a window, and a multiple of its patch")
-        model.norm_window = a.norm_window
+    frames = [int(v) or None for v in a.norm_window.split(",") if v]
+    if frames:
+        if not hasattr(model, "norm_window") or any(v and v % model.patch for v in frames):
+            ap.error("--norm-window needs a model whose causal frame takes a window, and multiples of its patch")
+        model.norm_window = frames[0]
     how = f"graft_{Path(a.graft).stem}" if a.graft else "items" if items else a.stack
     name = a.name or (f"{Path(a.model).name}_{how}"
                       + ("" if a.covariates == "none" else f"_{a.covariates}"))
@@ -719,7 +725,8 @@ def main():
                                                    flip=a.stack != "raw",
                                                    regress=a.covariates == "regress",
                                                    support=a.support, calendar=a.calendar,
-                                                   cadence=a.cadence)
+                                                   cadence=a.cadence,
+                                                   frames=frames if len(frames) > 1 else ())
         else:
             predictions, info = predict_task(model, task, a.stack, device, a.batch_size,
                                              a.covariates, a.selection_series, a.support,
