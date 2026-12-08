@@ -444,6 +444,26 @@ def calendar_rows(past, future):
     return list(rows[:, :len(past)]), list(rows[:, len(past):])
 
 
+ECHO_MIN = 128
+
+
+def echoes(past, future, ys):
+    """Each series of `ys` one year back by its dates, over the history then over the horizon
+    (missing where the year before is not in the history); nothing for a series whose year
+    holds under ECHO_MIN steps, a return the trunk takes from its context by itself."""
+    import pandas as pd
+    past, future = np.asarray(past).ravel(), np.asarray(future).ravel()
+    t = pd.DatetimeIndex(np.concatenate([past, future]))
+    step = pd.Series(t).diff().median()
+    if pd.Timedelta(days=365) / step < ECHO_MIN:
+        return [], []
+    at = t.get_indexer(t - pd.DateOffset(years=1), method="nearest", tolerance=step / 2)
+    at[at >= len(past)] = -1
+    rows = [np.where(at >= 0, np.asarray(y, dtype=np.float32)[np.clip(at, 0, len(past) - 1)], np.nan)
+            .astype(np.float32) for y in ys]
+    return [r[:len(past)] for r in rows], [r[len(past):] for r in rows]
+
+
 COARSER, CADENCE_TAIL = (1, 4, 16, 64, 256), 2048
 
 
@@ -524,7 +544,8 @@ def predict_task_items(model, task, device, batch_rows: int, flip: bool = True,
     read beside each item, as rows known in advance (calendar_rows). `cadence` "context": each
     item is read at the cadence its own context designates (item_cadences); "held": the task
     is read at the cadence the held-out end of the contexts of its first window designates
-    (held_out_cadence)."""
+    (held_out_cadence). With "echo" in `support`, each target of an item is read beside
+    itself one year back, a row known in advance (echoes), where an item of the window has one."""
     import datasets
     from timessm.conditioned import KNOWN
     from timessm.patched import PAST_COVARIATE, TARGET
@@ -559,7 +580,14 @@ def predict_task_items(model, task, device, batch_rows: int, flip: bool = True,
             if calendar:
                 dated = calendar_rows(row[task.timestamp_column], nxt[task.timestamp_column])
                 rows, ahead = rows + dated[0], ahead + dated[1]
-            items.append((np.stack(rows)[:, -max_len:], np.stack(ahead), bases))
+            if "echo" in support.split(","):
+                back = echoes(row[task.timestamp_column], nxt[task.timestamp_column], ys)
+                rows, ahead = rows + back[0], ahead + back[1]
+            items.append((np.stack(rows), np.stack(ahead), bases))
+        own = len(roles) + (len(dated[0]) if calendar else 0)
+        if not any(np.isfinite(rows[own:, -max_len:]).any() for rows, _, _ in items):
+            items = [(rows[:own], ahead[:own], bases) for rows, ahead, bases in items]
+        items = [(rows[:, -max_len:], ahead, bases) for rows, ahead, bases in items]
         roles += [KNOWN] * (len(items[0][0]) - len(roles))
         info["rows_per_item"] = len(roles)
         fans = [None] * len(items)
@@ -672,13 +700,14 @@ def main():
                     help="comma-separated rates (1 the series as it is, 0.5 twice as fine): every "
                          "series is read at each and the forecasts averaged evenly, nothing fitted")
     ap.add_argument("--support", default="",
-                    help="floor, round, start, steps, shut, rest, depart, level or shift, joined by commas: a series never negative "
+                    help="floor, round, start, steps, shut, rest, depart, echo, level or shift, joined by commas: a series never negative "
                          "is not forecast below 0, a series of whole values is forecast in whole values, "
                          "a series that opens on zeros is read from its first value, a series that "
                          "never falls is read by its steps, an item is forecast at 0 where a known flag "
                          "takes a value under which its target was always 0, a series that rests at its "
                          "lowest (highest) value is not forecast below (above) it, a covariate of categories "
                          "is given as how far the target stood from the level of its phase where each occurred, "
+                         "each target of an item is read beside itself one year back where its year holds 128 steps or more, "
                          "a long context is read block by block at the level and spread of its end (level) or "
                          "at its level (shift)")
     ap.add_argument("--cadence", default="season", choices=("season", "context", "held", "spread"),

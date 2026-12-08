@@ -277,3 +277,71 @@ def test_rates_given_are_read_evenly_and_nothing_is_fitted(monkeypatch):
     monkeypatch.setattr(EF.SF, "forecast", forecast)
     _, info = EF.predict_task(None, Task(), "ratein", "cpu", 8, rates=[1.0, 0.5, 0.25])
     assert seen["weights"] == {1.0: 1 / 3, 0.5: 1 / 3, 0.25: 1 / 3} and info["forecasts"] == 1
+
+
+def test_a_series_is_read_beside_itself_one_year_back_by_its_dates():
+    import numpy as np
+    days = np.arange("2021-01-01", "2024-03-15", dtype="datetime64[D]")
+    n, y = len(days) - 14, np.arange(len(days) - 14, dtype=np.float32)
+    (past,), (ahead,) = EF.echoes(days[:n], days[n:], [y])
+    assert past.shape == (n,) and ahead.shape == (14,) and np.isnan(past[:365]).all()
+    at = lambda d: int(np.flatnonzero(days == np.datetime64(d))[0])
+    assert past[at("2022-01-01")] == at("2021-01-01") and past[at("2023-12-25")] == at("2022-12-25")
+    assert past[at("2024-02-29")] == at("2023-02-28") and ahead[0] == at("2023-03-01")      # the first day ahead: 1 March 2024
+    hours = np.arange("2022-01-01T00", "2024-01-03T00", dtype="datetime64[h]")
+    (past,), (ahead,) = EF.echoes(hours[:-48], hours[-48:], [np.arange(len(hours) - 48, dtype=np.float32)])
+    assert past[8760] == 0 and ahead[-1] == len(hours) - 1 - 8760
+    # A year of 52 steps is a return the trunk takes by itself: no row. A horizon past a year: missing there.
+    weeks = np.arange("2015-01-04", "2024-01-07", np.timedelta64(7, "D"), dtype="datetime64[D]")
+    assert EF.echoes(weeks[:-8], weeks[-8:], [np.zeros(len(weeks) - 8, dtype=np.float32)]) == ([], [])
+    (_,), (ahead,) = EF.echoes(days[:400], days[400:800], [y[:400]])
+    assert np.isfinite(ahead[:365]).all() and np.isnan(ahead[365:]).all()
+
+
+def test_an_item_is_read_beside_its_echo_where_an_item_of_the_window_has_a_year_behind_it(monkeypatch):
+    import types
+    import numpy as np
+    import torch
+    from timessm.conditioned import KNOWN
+    from timessm.patched import TARGET
+    seen = []
+
+    class Rows(list):
+        def with_format(self, _):
+            return self
+
+    def task(lengths):
+        days = np.arange("2020-01-01", "2024-01-01", dtype="datetime64[D]")
+        past = Rows([{"target": np.arange(n, dtype=np.float32) + 1, "timestamp": days[len(days) - 4 - n:-4]} for n in lengths])
+        future = Rows([{"target": np.zeros(4, dtype=np.float32), "timestamp": days[-4:]} for _ in lengths])
+
+        class Window:
+            target_columns, known_dynamic_columns, past_dynamic_columns = ["target"], [], []
+            def get_input_data(self): return past, future
+
+        class Task:
+            horizon, freq, seasonality, timestamp_column, quantile_levels = 4, "D", 7, "timestamp", list(EF.LEVELS)
+            def load_full_dataset(self): pass
+            def iter_windows(self): return [Window()]
+        return Task()
+
+    class Model:
+        input_length, delta_range = 600, (1 / 64, 8.0)
+        def forecast_items(self, x, n, w, roles, future):
+            seen.append((x.clone(), roles.clone(), future.clone()))
+            return {"quantiles_denorm": torch.ones(x.shape[0], x.shape[1], n, len(EF.LEVELS))}
+
+    monkeypatch.setitem(sys.modules, "datasets", types.SimpleNamespace(
+        DatasetDict=dict, Dataset=types.SimpleNamespace(from_dict=lambda columns: columns)))
+    read = lambda lengths, support: (seen.clear(), EF.predict_task_items(Model(), task(lengths), "cpu", 8, flip=False, support=support))[1][1]
+    assert read([900, 200], "floor,echo")["rows_per_item"] == 2
+    (x, roles, fut), = seen
+    assert roles.tolist() == [TARGET, KNOWN] and x.shape == (2, 2, 600)
+    long = int(torch.argmax(torch.isfinite(x[:, 0]).sum(-1)))                    # the item of 900 days, its last 600 read
+    back = x[long, 0].numpy() - 365                                              # itself, 365 steps back, where it had begun
+    np.testing.assert_array_equal(x[long, 1].numpy(), np.where(back >= 1, back, np.nan))
+    np.testing.assert_array_equal(fut[long, 1].numpy(), np.arange(901, 905, dtype=np.float32) - 365)
+    assert torch.isnan(x[1 - long, 1]).all() and torch.isnan(fut[1 - long, 1]).all() and torch.isnan(fut[:, 0]).all()
+    # No item of the window has a year behind it, or the echo is not asked for: the items as they are.
+    assert read([200, 300], "floor,echo")["rows_per_item"] == 1 and seen[0][0].shape[1] == 1
+    assert read([900, 200], "floor")["rows_per_item"] == 1 and seen[0][0].shape[1] == 1
