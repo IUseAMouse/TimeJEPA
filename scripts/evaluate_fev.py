@@ -139,8 +139,10 @@ def levelled(rows: np.ndarray, support: str) -> np.ndarray:
     the mean and deviation of those last steps. A level and a spread that drift along a long context
     are then read as those of its end; the shapes within a block, and what ties the rows there, are
     kept. The oldest block holds what is left, half a block at least. A row that rests at its lowest
-    or highest value is left as it is (its floor would move), and so is a block without two values."""
-    if "level" not in support or rows.shape[1] < LEVEL + LEVEL // 2:
+    or highest value is left as it is (its floor would move), and so is a block without two values.
+    With "shift" in place of "level", a block is brought to the mean of the last steps alone, its
+    spread left as it is."""
+    if not {"level", "shift"} & set(support.split(",")) or rows.shape[1] < LEVEL + LEVEL // 2:
         return rows
     out = rows.astype(np.float64)
     for r in out:
@@ -153,7 +155,8 @@ def levelled(rows: np.ndarray, support: str) -> np.ndarray:
             part = r[start:end]
             seen = np.isfinite(part)
             if seen.sum() > 1 and part[seen].std() > 0:
-                part[seen] = (part[seen] - part[seen].mean()) / part[seen].std() * near.std() + near.mean()
+                gain = near.std() / part[seen].std() if "level" in support else 1.0
+                part[seen] = (part[seen] - part[seen].mean()) * gain + near.mean()
             end = start
     return out.astype(np.float32)
 
@@ -650,13 +653,13 @@ def main():
                     help="comma-separated rates (1 the series as it is, 0.5 twice as fine): every "
                          "series is read at each and the forecasts averaged evenly, nothing fitted")
     ap.add_argument("--support", default="",
-                    help="floor, round, start, steps, shut, rest, level, joined by commas: a series never negative "
+                    help="floor, round, start, steps, shut, rest, level or shift, joined by commas: a series never negative "
                          "is not forecast below 0, a series of whole values is forecast in whole values, "
                          "a series that opens on zeros is read from its first value, a series that "
                          "never falls is read by its steps, an item is forecast at 0 where a known flag "
                          "takes a value under which its target was always 0, a series that rests at its "
                          "lowest (highest) value is not forecast below (above) it, a long context is read "
-                         "block by block at the level and spread of its end")
+                         "block by block at the level and spread of its end (level) or at its level (shift)")
     ap.add_argument("--cadence", default="season", choices=("season", "context", "held", "spread"),
                     help="the cadence a model that reads items is told: that of the task's season; "
                          "context: for each item the one, among it and coarser ones, under which the "

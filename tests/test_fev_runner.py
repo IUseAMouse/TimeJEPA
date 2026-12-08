@@ -86,6 +86,10 @@ def test_a_long_context_is_given_block_by_block_at_the_level_and_spread_of_its_e
         np.testing.assert_allclose([out[0, lo:hi].mean(), out[0, lo:hi].std()], [near.mean(), near.std()], rtol=1e-4)
         # Within a block the shape is kept: the same series up to a level and a gain.
         assert np.corrcoef(out[0, lo:hi], drift[lo:hi])[0, 1] > 0.9999
+    shifted = EF.levelled(rows, "shift")                                # the level alone: a block keeps its spread
+    for lo, hi in ((0, B + B // 4), (B + B // 4, 2 * B + B // 4)):
+        np.testing.assert_allclose(shifted[0, lo:hi] - drift[lo:hi], near.mean() - drift[lo:hi].astype(np.float64).mean(), rtol=1e-3)
+    np.testing.assert_array_equal(shifted[:, -B:], rows[:, -B:])
     np.testing.assert_array_equal(np.isfinite(out[2]), np.isfinite(gaps))
     np.testing.assert_allclose(np.nanmean(out[2, :B + B // 4]), near.mean(), rtol=1e-4)
 
