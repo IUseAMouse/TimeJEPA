@@ -50,7 +50,8 @@ next-patch median errs least over the end of the item's context (item_cadences).
 held` chooses one cadence for the task, on its first window: among the task's own and those up
 to 16 times as fine and 64 times as coarse, the one under which the last steps of the contexts
 (as many as the horizon), forecast from what stands before them, have the lowest quantile loss
-(held_out_cadence). Nothing is fitted and nothing of the horizon is seen. Off by default.
+(held_out_cadence). Nothing is fitted and nothing of the horizon is seen. `--cadence spread`
+averages evenly the forecasts at the cadence of the task, half of it and twice it. Off by default.
 
 The output is one row per task in fev's own format (Task.evaluation_summary), so
 fev.leaderboard and the result files of the fev repository compare with it directly. A task
@@ -517,13 +518,18 @@ def predict_task_items(model, task, device, batch_rows: int, flip: bool = True,
                 w = item_cadences(model, x, fut, role_t, float(w_item))
                 info["coarser"] = info.get("coarser", 0) + int((w > 1.5 * w_item).sum())
                 info["items"] = info.get("items", 0) + len(chunk)
+            # "spread": the fans at the cadence of the task, half of it and twice it, averaged evenly.
+            spread = [f for f in ((0.5, 1.0, 2.0) if cadence == "spread" else (1.0,))
+                      if f == 1 or model.delta_range[0] <= w_item * f <= model.delta_range[1]]
+            quants = 0.0
             with torch.no_grad():
-                out = model.forecast_items(x, n=h, w=w, roles=role_t, future=fut)
-                quants = out["quantiles_denorm"].double()
-                if flip:
-                    mirrored = model.forecast_items(torch.where(is_target, -x, x), n=h, w=w,
-                                                    roles=role_t, future=fut)
-                    quants = 0.5 * (quants - mirrored["quantiles_denorm"].double().flip(-1))
+                for f in spread:
+                    one = model.forecast_items(x, n=h, w=f * w, roles=role_t, future=fut)["quantiles_denorm"].double()
+                    if flip:
+                        mirrored = model.forecast_items(torch.where(is_target, -x, x), n=h, w=f * w,
+                                                        roles=role_t, future=fut)
+                        one = 0.5 * (one - mirrored["quantiles_denorm"].double().flip(-1))
+                    quants = quants + one / len(spread)
             quants = quants[:, :len(targets)].cpu().numpy()
             if regress:
                 quants, used = items_regress(model, x, fut, role_t, w, h, quants, flip)
@@ -602,12 +608,13 @@ def main():
                          "a series that opens on zeros is read from its first value, a series that "
                          "never falls is read by its steps, an item is forecast at 0 where a known flag "
                          "takes a value under which its target was always 0")
-    ap.add_argument("--cadence", default="season", choices=("season", "context", "held"),
+    ap.add_argument("--cadence", default="season", choices=("season", "context", "held", "spread"),
                     help="the cadence a model that reads items is told: that of the task's season; "
                          "context: for each item the one, among it and coarser ones, under which the "
                          "model errs least over the item's own context; held: for the task the one, "
                          "among it, finer and coarser ones, under which the end of the contexts of its "
-                         "first window is forecast best from what stands before")
+                         "first window is forecast best from what stands before; spread: the "
+                         "forecasts at the task's cadence, half of it and twice it, averaged evenly")
     ap.add_argument("--calendar", action="store_true",
                     help="a model that reads items is given the calendar of each item's dates (where "
                          "each instant stands in its day, its week and its year) as rows known in advance")
