@@ -345,3 +345,63 @@ def test_an_item_is_read_beside_its_echo_where_an_item_of_the_window_has_a_year_
     # No item of the window has a year behind it, or the echo is not asked for: the items as they are.
     assert read([200, 300], "floor,echo")["rows_per_item"] == 1 and seen[0][0].shape[1] == 1
     assert read([900, 200], "floor")["rows_per_item"] == 1 and seen[0][0].shape[1] == 1
+
+
+def test_an_item_is_read_beside_the_series_of_its_window_that_moved_most_like_it(monkeypatch):
+    import types
+    import numpy as np
+    import torch
+    from timessm.patched import PAST_COVARIATE, TARGET
+    rng = np.random.default_rng(0)
+    t = np.arange(300)
+    wave = lambda period, n: (10 * np.sin(2 * np.pi * t[-n:] / period) + rng.normal(0, 0.5, n)).astype(np.float32)
+    series = [wave(11, 300), wave(11, 300), wave(11, 200), wave(37, 300), wave(37, 300), wave(37, 300), np.full(300, 5.0, np.float32)]
+    items = [(y[None], np.full((1, 4), np.nan, np.float32), (None,)) for y in series]
+    out = EF.with_kin(items, ["a"] * 6 + ["a"])
+    assert all(rows.shape == (1 + EF.KIN, len(y)) and ahead.shape == (1 + EF.KIN, 4) and np.isnan(ahead).all()
+               for (rows, ahead, _), y in zip(out, series))
+    same = lambda a, b: np.array_equal(a, b, equal_nan=True)
+    short = np.concatenate([np.full(100, np.nan, np.float32), series[2]])  # the shorter one, set on its end
+    first, second = out[0][0][1:3]                                         # the two other waves of its period
+    assert (same(first, series[1]) and same(second, short)) or (same(first, short) and same(second, series[1]))
+    assert {tuple(r) for r in out[2][0][1:3]} == {tuple(series[0][-200:]), tuple(series[1][-200:])}
+    assert {tuple(r) for r in out[3][0][1:3]} == {tuple(series[4]), tuple(series[5])}
+    assert np.isnan(out[6][0][1:]).all()                                  # a series that never moves: no kin
+    # A series that ends on another date is no kin of the others, nor they of it.
+    apart = EF.with_kin(items[:3], ["a", "b", "a"])
+    assert same(apart[0][0][1], short) and np.isnan(apart[0][0][2:]).all() and np.isnan(apart[1][0][1:]).all()
+
+    seen = []
+
+    class Rows(list):
+        def with_format(self, _):
+            return self
+
+    days = np.arange("2023-01-01", "2023-11-01", dtype="datetime64[D]")
+    past = Rows([{"target": y, "timestamp": days[:len(y)]} for y in series[:2] + series[3:5]])
+    future = Rows([{"target": np.zeros(4, np.float32), "timestamp": days[300:304]}] * 4)
+
+    class Window:
+        target_columns, known_dynamic_columns, past_dynamic_columns = ["target"], [], []
+        def get_input_data(self): return past, future
+
+    class Task:
+        horizon, freq, seasonality, timestamp_column, quantile_levels = 4, "D", 7, "timestamp", list(EF.LEVELS)
+        def load_full_dataset(self): pass
+        def iter_windows(self): return [Window()]
+
+    class Model:
+        input_length, delta_range = 600, (1 / 64, 8.0)
+        def forecast_items(self, x, n, w, roles, future):
+            seen.append((x.clone(), roles.clone()))
+            return {"quantiles_denorm": torch.ones(x.shape[0], x.shape[1], n, len(EF.LEVELS))}
+
+    monkeypatch.setitem(sys.modules, "datasets", types.SimpleNamespace(
+        DatasetDict=dict, Dataset=types.SimpleNamespace(from_dict=lambda columns: columns)))
+    _, info = EF.predict_task_items(Model(), Task(), "cpu", 64, flip=False, support="kin")
+    (x, roles), = seen
+    assert info["rows_per_item"] == 1 + EF.KIN and roles.tolist() == [TARGET] + [PAST_COVARIATE] * EF.KIN
+    np.testing.assert_array_equal(x[0, 1].numpy(), series[1])
+    np.testing.assert_array_equal(x[3, 1].numpy(), series[3])
+    seen.clear()
+    assert EF.predict_task_items(Model(), Task(), "cpu", 64, flip=False, support="floor")[1]["rows_per_item"] == 1

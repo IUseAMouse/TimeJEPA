@@ -464,6 +464,48 @@ def echoes(past, future, ys):
     return [r[:len(past)] for r in rows], [r[len(past):] for r in rows]
 
 
+KIN, KIN_TAIL, KIN_POOL, KIN_SHARED = 4, 1024, 256, 64
+
+
+def with_kin(items, ends):
+    """Each item of a window beside the KIN series of the window that moved most like its own
+    over the last KIN_TAIL steps they share (the absolute correlation of their first rows,
+    KIN_SHARED steps in common at least), rows the model takes as covariates of the past: among
+    the series that end on the same date as it (a series that ends later would show what
+    follows its origin), KIN_POOL of them at most, drawn once. Missing rows where it has fewer."""
+    rng = np.random.default_rng(0)
+    tails = np.full((len(items), KIN_TAIL), np.nan, dtype=np.float32)
+    for i, (rows, _, _) in enumerate(items):
+        tails[i, max(0, KIN_TAIL - rows.shape[1]):] = rows[0, -KIN_TAIL:]
+    with np.errstate(invalid="ignore", divide="ignore"), warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        z = (tails - np.nanmean(tails, 1, keepdims=True)) / np.nanstd(tails, 1, keepdims=True)
+    seen = np.isfinite(z)
+    z = np.where(seen, z, 0.0).astype(np.float32)
+    kin = np.full((len(items), KIN), -1)
+    for end in set(ends):
+        group = np.array([i for i, e in enumerate(ends) if e == end])
+        pool = group if len(group) <= KIN_POOL else np.sort(rng.choice(group, KIN_POOL, replace=False))
+        for j in range(0, len(group), 4096):
+            part = group[j:j + 4096]
+            shared = seen[part].astype(np.float32) @ seen[pool].astype(np.float32).T
+            with np.errstate(invalid="ignore", divide="ignore"):
+                near = np.abs(z[part] @ z[pool].T) / shared
+            near[(shared < KIN_SHARED) | ~np.isfinite(near) | (part[:, None] == pool[None])] = -1.0
+            best = np.argsort(-near, 1)[:, :KIN]
+            kin[part, :best.shape[1]] = np.where(np.take_along_axis(near, best, 1) >= 0, pool[best], -1)
+    out = []
+    for i, (rows, ahead, bases) in enumerate(items):
+        more = np.full((KIN, rows.shape[1]), np.nan, dtype=rows.dtype)
+        for k, j in enumerate(kin[i]):
+            if j >= 0:
+                other = items[j][0][0, -rows.shape[1]:]
+                more[k, rows.shape[1] - len(other):] = other
+        out.append((np.concatenate([rows, more]),
+                    np.concatenate([ahead, np.full((KIN, ahead.shape[1]), np.nan, dtype=ahead.dtype)]), bases))
+    return out
+
+
 COARSER, CADENCE_TAIL = (1, 4, 16, 64, 256), 2048
 
 
@@ -545,7 +587,9 @@ def predict_task_items(model, task, device, batch_rows: int, flip: bool = True,
     item is read at the cadence its own context designates (item_cadences); "held": the task
     is read at the cadence the held-out end of the contexts of its first window designates
     (held_out_cadence). With "echo" in `support`, each target of an item is read beside
-    itself one year back, a row known in advance (echoes), where an item of the window has one."""
+    itself one year back, a row known in advance (echoes), where an item of the window has one;
+    with "kin", an item of one target beside the series of its window that moved most like it
+    (with_kin)."""
     import datasets
     from timessm.conditioned import KNOWN
     from timessm.patched import PAST_COVARIATE, TARGET
@@ -565,8 +609,10 @@ def predict_task_items(model, task, device, batch_rows: int, flip: bool = True,
         targets = list(window.target_columns)
         known, before = list(window.known_dynamic_columns), list(window.past_dynamic_columns)
         roles = [TARGET] * len(targets) + [KNOWN] * len(known) + [PAST_COVARIATE] * len(before)
-        items = []
+        items, ends, kin = [], [], "kin" in support.split(",") and len(targets) == 1
         for row, nxt in zip(past.with_format("numpy"), future.with_format("numpy")):
+            if kin:
+                ends.append(np.asarray(row[task.timestamp_column]).ravel()[-1])
             ys, bases = zip(*(as_steps(from_start(np.asarray(row[c], dtype=np.float32).ravel(), support),
                                        support) for c in targets))
             rows, ahead = list(ys), [np.full(h, np.nan, np.float32)] * len(targets)
@@ -589,6 +635,8 @@ def predict_task_items(model, task, device, batch_rows: int, flip: bool = True,
             items = [(rows[:own], ahead[:own], bases) for rows, ahead, bases in items]
         items = [(rows[:, -max_len:], ahead, bases) for rows, ahead, bases in items]
         roles += [KNOWN] * (len(items[0][0]) - len(roles))
+        if kin and len(items) > 1:
+            items, roles = with_kin(items, ends), roles + [PAST_COVARIATE] * KIN
         info["rows_per_item"] = len(roles)
         fans = [None] * len(items)
         size = max(1, batch_rows // len(roles))
@@ -700,7 +748,7 @@ def main():
                     help="comma-separated rates (1 the series as it is, 0.5 twice as fine): every "
                          "series is read at each and the forecasts averaged evenly, nothing fitted")
     ap.add_argument("--support", default="",
-                    help="floor, round, start, steps, shut, rest, depart, echo, level or shift, joined by commas: a series never negative "
+                    help="floor, round, start, steps, shut, rest, depart, echo, kin, level or shift, joined by commas: a series never negative "
                          "is not forecast below 0, a series of whole values is forecast in whole values, "
                          "a series that opens on zeros is read from its first value, a series that "
                          "never falls is read by its steps, an item is forecast at 0 where a known flag "
@@ -708,6 +756,7 @@ def main():
                          "lowest (highest) value is not forecast below (above) it, a covariate of categories "
                          "is given as how far the target stood from the level of its phase where each occurred, "
                          "each target of an item is read beside itself one year back where its year holds 128 steps or more, "
+                         "an item of one target is read beside the 4 series of its window that moved most like it, "
                          "a long context is read block by block at the level and spread of its end (level) or "
                          "at its level (shift)")
     ap.add_argument("--cadence", default="season", choices=("season", "context", "held", "spread"),
