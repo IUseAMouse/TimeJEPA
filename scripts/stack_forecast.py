@@ -27,6 +27,7 @@ from timejepa.evaluation import ratein as ratein_mod
 # +ratein_bt_windows=4 +tta_flip=true +freq_delta=true.
 K_UP = (2, 3, 4)
 MIN_BT, BT_WINDOWS = 4, 4
+RATES = tuple(ratein_mod.K_CANDIDATES) + tuple(1.0 / m for m in K_UP)
 NATIVE = {1: 1.0}
 
 
@@ -44,10 +45,9 @@ def mixture_weights(model, pasts: Sequence[np.ndarray], h: int, season: Optional
     pasts = list(pasts)
     if max_series and len(pasts) > max_series:
         pasts = [pasts[i] for i in np.linspace(0, len(pasts) - 1, max_series).round().astype(int)]
-    candidates = tuple(ratein_mod.K_CANDIDATES) + tuple(1.0 / m for m in K_UP)
     _, diag = EG._backtest_series_k(
         model, pasts, h, 0, _max_len(model), model.patching.stride,
-        model.patching.patch_size, device, batch_size, pooled=True, k_candidates=candidates,
+        model.patching.patch_size, device, batch_size, pooled=True, k_candidates=RATES,
         min_bt=MIN_BT, n_bt_windows=BT_WINDOWS, freq_season=season)
     return EG._mix_weights(diag["ratios"]), diag
 

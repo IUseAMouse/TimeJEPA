@@ -87,3 +87,15 @@ def test_a_config_is_read_window_by_window_from_the_oldest_at_the_rate_of_its_se
     model = Model()
     GI.evaluate_config(model, "bizitobs_l2c/H/short", data, "cpu", 64, flip=False)
     assert {round(float(w[0]), 6) for _, w in model.calls} == {round(24 / 168, 6)}       # a weekly cycle only: 7 days of hours
+
+
+@pytest.mark.parametrize("k", [3, 0.5])
+def test_items_at_a_rate_of_ratein_are_forecast_as_the_stack_forecasts_their_rows(GI, k):
+    import stack_forecast as SF
+    from timessm.patched import TARGET
+    series, model = items(), Model()
+    kept = series[:V] + series[3 * V:]                                   # the two items without a gap
+    got = GI.EF.fans_at(model, [np.stack(kept[:V]), np.stack(kept[V:])], [np.full((V, H), np.nan, np.float32)] * 2,
+                        torch.full((V,), TARGET), 1.0, H, k, flip=True)
+    np.testing.assert_allclose(got.reshape(2 * V, H, -1), np.stack(SF.forecast(model, kept, H, PERIOD, {k: 1.0}, "cpu")),
+                               rtol=1e-5)

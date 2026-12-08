@@ -19,7 +19,7 @@ otherwise (timejepa.data.frequency): metadata of the task, never its values.
 
 A model trained to read items (an export of train_trunk.py) reads them instead: the rows
 of an item (its targets, its covariates known in advance, its covariates known up to the
-cutoff) together, with the flip on the targets (no RateIN on items yet); `--alone` has it
+cutoff) together, with the flip on the targets (RateIN on items: `--mixture`); `--alone` has it
 forecast every series by itself, with the stack, as a model that does not read items.
 `--graft <checkpoint of train_graft.py>` puts a graft on the published trunk given as
 --model and reads items the same way. With `--covariates regress` as well, the in-context
@@ -29,7 +29,13 @@ to its forecast.
 `--rates 1,0.5,0.25` reads every series at each of these rates (0.5: on a grid twice as fine,
 as RateIN resamples it) and averages the forecasts evenly. Nothing is fitted: the weights of
 the RateIN mixture come from the first window, and a series of fifty points gives it little
-to fit them on. For the series read alone (not yet for the items read whole).
+to fit them on. For the series read alone.
+
+`--mixture` is the RateIN mixture for a model that reads items: each item is read at the rates of
+the stack as well (every row by means of blocks of 2 to 48 steps, or on a grid 2 to 4 times as
+fine; what is known ahead likewise; the cadence told being that of the rate) and the fans, brought
+back to the grid of the task, are averaged under the weights of the stack. Those are fitted once,
+on the held-out ends of the history of the first window of the task (rate_weights). Off by default.
 
 `--support floor,round` keeps a forecast within what the context of its series shows: nothing
 below 0 for a series that never was, whole values for a series of whole values. With `start`
@@ -86,8 +92,10 @@ for sibling in (os.environ.get("TIMESSM"), ROOT.parent / "TimeSSM", ROOT.parent 
         break
 
 import covariate_ridge as CR  # noqa: E402
+import evaluate_gift as EG  # noqa: E402
 import stack_forecast as SF  # noqa: E402
 from timejepa.data import frequency as frequency_mod  # noqa: E402
+from timejepa.evaluation import ratein as ratein_mod  # noqa: E402
 
 logger = logging.getLogger("evaluate_fev")
 FEV_BENCH = ("https://raw.githubusercontent.com/autogluon/fev/refs/heads/main/"
@@ -590,11 +598,52 @@ def fans_of(model, x, fut, w, roles, h: int, apart: bool = False):
     return alone.unflatten(0, tuple(x.shape[:2]))[:, :, 0]
 
 
-def held_out_losses(model, held, roles, w: float, h: int, size: int, support: str = "") -> np.ndarray:
+def at_rate(rows: np.ndarray, ahead: np.ndarray, k, max_len: int):
+    """An item (rows [V, T], what is known ahead of them [V, h]) on the grid of the rate `k` of RateIN:
+    means of blocks of k steps, those of the rows ending on their last step and those ahead starting
+    after it (the last one may be short), or, for k = 1/m, a grid m times as fine between block centres."""
+    k = ratein_mod.norm_k(k)
+    if k == 1:
+        return rows, ahead
+    rows = np.stack([ratein_mod.resample_context(r, k, max_len) for r in rows])
+    if k < 1:
+        return rows, np.stack([ratein_mod.upsample(r, round(1 / k)) for r in ahead])
+    blocks = np.pad(ahead, ((0, 0), (0, -ahead.shape[1] % k)), constant_values=np.nan).reshape(len(ahead), -1, k)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        return rows, np.nanmean(blocks, -1)
+
+
+def fans_at(model, rows, ahead, roles, w: float, h: int, k=1, flip: bool = False, apart: bool = False) -> np.ndarray:
+    """Quantiles [B, V, h, Q] of the model for items (rows [V, T] each, what is known ahead of them [V, h])
+    read at the rate `k` of RateIN (at_rate) under the cadence `w`, brought back to their own grid; `flip`:
+    averaged with those of the targets mirrored."""
+    from timessm.patched import TARGET
+
+    read = [(r, a) if k == 1 else at_rate(r, a, k, model.input_length) for r, a in zip(rows, ahead)]
+    width, n = max(r.shape[1] for r, _ in read), ratein_mod.fc_horizon(h, k)
+    x = np.full((len(read), len(roles), width), np.nan, dtype=np.float32)
+    for b, (r, _) in enumerate(read):
+        x[b, :, width - r.shape[1]:] = r
+    x = torch.from_numpy(x).to(roles.device)
+    fut = torch.from_numpy(np.stack([a for _, a in read]).astype(np.float32)).to(roles.device)
+    w = torch.full((len(read),), float(w), device=roles.device)
+    with torch.no_grad():
+        fans = fans_of(model, x, fut, w, roles, n, apart).double()
+        if flip:
+            mirrored = fans_of(model, torch.where((roles == TARGET)[None, :, None], -x, x), fut, w, roles, n, apart)
+            fans = 0.5 * (fans - mirrored.double().flip(-1))
+    fans = fans.cpu().numpy()
+    return fans if k == 1 else np.stack([[ratein_mod.to_native_fan(f, h, k) for f in item] for item in fans])
+
+
+def held_out_losses(model, held, roles, w: float, h: int, size: int, support: str = "", rate=1,
+                    scaled: bool = True) -> np.ndarray:
     """Quantile loss of the last h steps of each of `held` (rows [V, T]), forecast from what stands
     before them (the rows known in advance given over those steps; levelled, or each target read
-    apart, under `support`), each target over its own deviation [len(held), targets]; missing
-    where a target has none. `roles` [V] on the device of the model."""
+    apart, under `support`; at the `rate` of RateIN, fans_at), each target over its own deviation
+    unless not `scaled` [len(held), targets]; missing where a target has none. `roles` [V] on the
+    device of the model."""
     from timessm.conditioned import KNOWN
     from timessm.patched import TARGET
 
@@ -602,22 +651,40 @@ def held_out_losses(model, held, roles, w: float, h: int, size: int, support: st
     losses = []
     for j in range(0, len(held), size):
         chunk = held[j:j + size]
-        width = max(r.shape[1] for r in chunk) - h
-        x = np.full((len(chunk), len(target), width), np.nan, dtype=np.float32)
-        for b, r in enumerate(chunk):
-            x[b, :, width + h - r.shape[1]:] = levelled(r[:, :-h], support)
-        ahead = np.stack([np.where(known[:, None], r[:, -h:], np.nan) for r in chunk]).astype(np.float32)
-        truth = np.stack([r[target, -h:] for r in chunk]).astype(np.float64)
-        with torch.no_grad():
-            fan = fans_of(model, torch.from_numpy(x).to(roles.device), torch.from_numpy(ahead).to(roles.device),
-                          torch.full((len(chunk),), float(w), device=roles.device), roles, h, "apart" in support.split(","))
-        miss = truth[..., None] - fan.double().cpu().numpy()[:, target]
+        fan = fans_at(model, [levelled(r[:, :-h], support) for r in chunk],
+                      [np.where(known[:, None], r[:, -h:], np.nan) for r in chunk], roles, w, h, rate,
+                      apart="apart" in support.split(","))
+        miss = np.stack([r[target, -h:] for r in chunk]).astype(np.float64)[..., None] - fan[:, target]
         with np.errstate(invalid="ignore", divide="ignore"), warnings.catch_warnings():
             warnings.simplefilter("ignore", RuntimeWarning)
-            loss = (np.nanmean(np.maximum(LEVELS * miss, (LEVELS - 1) * miss), (-2, -1))
-                    / np.stack([np.nanstd(r[target, :-h], -1) for r in chunk]))
+            loss = np.nanmean(np.maximum(LEVELS * miss, (LEVELS - 1) * miss), (-2, -1))
+            if scaled:
+                loss = loss / np.stack([np.nanstd(r[target, :-h], -1) for r in chunk])
         losses.append(np.where(np.isfinite(loss), loss, np.nan))
     return np.concatenate(losses)
+
+
+def rate_cadence(model, season: Optional[float], k=1) -> float:
+    """The cadence a model is told for a task of this season read at the rate `k` of RateIN."""
+    return 1.0 if season is None else EG.freq_delta_w(model, season, k)
+
+
+def rate_weights(model, held, roles, season: Optional[float], h: int, size: int, support: str = "") -> dict:
+    """The weights of the RateIN mixture {rate: weight} for the items of a task, fitted on the held-out
+    ends of the history of its first window as stack_forecast.mixture_weights fits them on series: the
+    quantile loss of each rate of the stack over that of the items as they are, summed over the ends and
+    targets both forecast; a rate under which a third of the ends are shorter than a patch is left out."""
+    base, ratios = held_out_losses(model, held, roles, rate_cadence(model, season), h, size, support, scaled=False), {}
+    for k in SF.RATES[1:]:
+        fit = [i for i, r in enumerate(held) if (r.shape[1] - h) / k >= model.patch]
+        if 3 * len(fit) < 2 * len(held):
+            continue
+        loss = held_out_losses(model, [held[i] for i in fit], roles, rate_cadence(model, season, k), h, size,
+                               support, k, scaled=False)
+        both = np.isfinite(loss) & np.isfinite(base[fit])
+        if both.any() and base[fit][both].sum() > 0:
+            ratios[k] = float(loss[both].sum() / base[fit][both].sum())
+    return EG._mix_weights(ratios)
 
 
 def held_out_cadence(model, items, roles, w: float, h: int, size: int) -> float:
@@ -695,7 +762,8 @@ def held_out_frame(model, held, roles, w: float, h: int, size: int, tried):
 
 def predict_task_items(model, task, device, batch_rows: int, flip: bool = True,
                        regress: bool = False, support: str = "", calendar: bool = False,
-                       cadence: str = "season", frames: Sequence[Optional[int]] = (), tried: Sequence = ()):
+                       cadence: str = "season", frames: Sequence[Optional[int]] = (), tried: Sequence = (),
+                       mixture: bool = False):
     """Predictions of a conditioned model for every window of a fev task: each item read
     whole (targets, known and past covariates). `regress`: the in-context regression on the
     rows given in advance, on top (items_regress). `calendar`: the calendar of its dates is
@@ -709,7 +777,8 @@ def predict_task_items(model, task, device, batch_rows: int, flip: bool = True,
     (with_kin); with "counter", a counter that starts again at even spans is forecast by its
     own past (replayed). `tried`: the ways the items of a window may be read rather than whole
     over their whole context, chosen at each window on the held-out ends of the history it gives
-    (held_out_frame)."""
+    (held_out_frame). `mixture`: the items are read at the rates of the RateIN stack as well, the
+    fans averaged under its weights, fitted once on the held-out ends of the first window (rate_weights)."""
     import datasets
     from timessm.conditioned import KNOWN
     from timessm.patched import PAST_COVARIATE, TARGET
@@ -719,7 +788,7 @@ def predict_task_items(model, task, device, batch_rows: int, flip: bool = True,
     season = season_of(task.freq, task.seasonality)
     w_item = 1.0 if season is None else frequency_mod.delta_scale(season, *model.delta_range)
     max_len = model.input_length
-    info = {"season": season, "forecasts": 0, "fallbacks": 0, "rows_per_item": 0}
+    info, rates = {"season": season, "forecasts": 0, "fallbacks": 0, "rows_per_item": 0}, {}
     if tried:
         model.norm_window = None
     phase = max(1, int(task.seasonality)) if "depart" in support.split(",") else 0
@@ -788,6 +857,10 @@ def predict_task_items(model, task, device, batch_rows: int, flip: bool = True,
         if cadence == "held" and "cadence" not in info:
             w_item = held_out_cadence(model, items, role_t, float(w_item), h, size)
             info["cadence"] = round(float(w_item), 5)
+        if mixture and "rates" not in info:         # the first window has the earliest cutoff
+            held = held_ends(items, h, model.patch, HELD_ITEMS)
+            rates = rate_weights(model, held, role_t, season, h, size, framed) if held else {1: 1.0}
+            info["rates"] = {str(k): round(v, 4) for k, v in rates.items()}
         for j in range(0, len(order), size):
             chunk = order[j:j + size]
             width = max(items[i][0].shape[1] for i in chunk)
@@ -817,6 +890,17 @@ def predict_task_items(model, task, device, batch_rows: int, flip: bool = True,
                         one = 0.5 * (one - mirrored.double().flip(-1))
                     quants = quants + one / len(views)
             quants = quants[:, :len(targets)].cpu().numpy()
+            if set(rates) - {1}:                    # each item at the rates its context is long enough for
+                mixed, mass = rates.get(1, 0.0) * quants, np.full(len(chunk), rates.get(1, 0.0))
+                for k, share in rates.items():
+                    fit = [b for b, i in enumerate(chunk) if k != 1 and items[i][0].shape[1] / k >= model.patch]
+                    if fit:
+                        mixed[fit] += share * fans_at(
+                            model, [levelled(items[chunk[b]][0], framed) for b in fit], [items[chunk[b]][1] for b in fit],
+                            role_t, rate_cadence(model, season, k), h, k, flip, apart)[:, :len(targets)]
+                        mass[fit] += share
+                mass = mass[:, None, None, None]
+                quants = np.where(mass > 0, mixed / np.maximum(mass, 1e-9), quants)
             if regress:
                 quants, used = items_regress(model, x, fut, role_t, w, h, quants, flip)
                 info["corrected"] += used
@@ -917,6 +1001,11 @@ def main():
                          "among it, finer and coarser ones, under which the end of the contexts of its "
                          "first window is forecast best from what stands before; spread: the "
                          "forecasts at the task's cadence, half of it and twice it, averaged evenly")
+    ap.add_argument("--mixture", action="store_true",
+                    help="a model that reads items reads them at the rates of the RateIN stack as well (means of "
+                         "blocks of 2 to 48 steps, grids 2 to 4 times as fine) and averages the fans under the "
+                         "weights of its mixture, fitted once on the held-out ends of the history of the first "
+                         "window of the task")
     ap.add_argument("--calendar", action="store_true",
                     help="a model that reads items is given the calendar of each item's dates (where "
                          "each instant stands in its day, its week and its year) as rows known in advance")
@@ -937,6 +1026,8 @@ def main():
 
     device = torch.device(a.device)
     model, items = load_model(a.model, a.graft, a.alone)
+    if a.mixture and (not items or a.cadence != "season"):
+        ap.error("--mixture is for a model that reads items, at the cadence of the season")
     model = model.to(device).eval()
     tried = [int(v) if v.isdigit() else v for v in a.frame.split(",") if v]
     if any(isinstance(v, int) and (not hasattr(model, "norm_window") or v % model.patch) for v in tried):
@@ -976,7 +1067,7 @@ def main():
                                                    support=a.support, calendar=a.calendar,
                                                    cadence=a.cadence,
                                                    frames=frames if len(frames) > 1 else (),
-                                                   tried=tried)
+                                                   tried=tried, mixture=a.mixture)
         else:
             predictions, info = predict_task(model, task, a.stack, device, a.batch_size,
                                              a.covariates, a.selection_series, a.support,

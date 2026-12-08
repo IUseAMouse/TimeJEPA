@@ -488,3 +488,67 @@ def test_a_task_is_read_in_the_frame_under_which_the_held_out_ends_of_its_histor
     assert fans.shape == (3, 2, 4, len(EF.LEVELS)) and (fans == 5).all()
     assert EF.lower(np.array([1.0, 1.1, 0.9, 1.0]), np.array([2.0, 2.1, 2.0, 1.9]))
     assert not EF.lower(np.array([1.0, 3.0, 0.5, 2.0]), np.array([1.1, 2.0, 1.0, 1.5]))   # lower on average, not surely
+
+
+def test_items_are_read_at_the_rates_of_ratein_under_the_weights_of_its_mixture(monkeypatch):
+    import types
+    import numpy as np
+    import torch
+    from timessm.patched import TARGET
+
+    # An item on the grid of a rate: blocks that end on the last step of its rows, and start after it ahead.
+    rows, ahead = np.arange(14, dtype=np.float32).reshape(2, 7), np.arange(10, dtype=np.float32).reshape(2, 5)
+    coarse, fine = EF.at_rate(rows, ahead, 2, 64), EF.at_rate(rows, ahead, 0.5, 64)
+    np.testing.assert_array_equal(coarse[0], [[1.5, 3.5, 5.5], [8.5, 10.5, 12.5]])
+    np.testing.assert_array_equal(coarse[1], [[0.5, 2.5, 4.0], [5.5, 7.5, 9.0]])          # the last block ahead is short
+    assert fine[0].shape == (2, 14)
+    np.testing.assert_allclose(fine[1][0], np.arange(-0.25, 4.5, 0.5))                    # a straight line stays one
+
+    class Model:
+        """Right (5) when told the cadence `best`, 4 otherwise."""
+        input_length, delta_range, patch = 600, (1 / 64, 8.0), 16
+
+        def __init__(self, best):
+            self.best, self.asked = best, []
+
+        def forecast_items(self, x, n, w, roles, future):
+            self.asked.append((float(w[0]), x.shape[-1], n))
+            said = 5.0 if float(w[0]) == self.best else 4.0
+            return {"quantiles_denorm": torch.full((x.shape[0], x.shape[1], n, len(EF.LEVELS)), said)}
+
+    roles, model = torch.tensor([TARGET]), Model(2.0)
+    assert EF.rate_cadence(model, 24, 2) == 2.0 and EF.rate_cadence(model, None, 2) == 1.0
+    held = EF.held_ends([(np.full((1, 200), 5.0, np.float32), None, None)], 8, 16, 64)    # 21 ends of 40 to 200 steps
+    assert EF.rate_weights(model, held, roles, 24, 8, 4) == {2: 1.0}
+    assert {(2.0, 96, 4), (0.5, 384, 16)} <= set(model.asked)                             # each rate on its grid, its horizon too
+    model = Model(8.0)                                 # too coarse for a third of the ends: not tried, however right
+    weights = EF.rate_weights(model, held, roles, 24, 8, 4)
+    assert weights == pytest.approx({1: 0.25, 2: 0.25, 3: 0.25, 4: 0.25})
+    assert sorted({round(w, 3) for w, _, _ in model.asked}) == [0.25, 0.333, 0.5, 1.0, 2.0, 3.0, 4.0]
+
+    class Rows(list):
+        def with_format(self, _):
+            return self
+
+    class Window:
+        target_columns, known_dynamic_columns, past_dynamic_columns = ["target"], [], []
+        def get_input_data(self):
+            return (Rows({"target": np.full(n, 5.0, np.float32)} for n in (300, 120, 20)),
+                    Rows({"target": np.zeros(8, np.float32)} for _ in range(3)))
+
+    class Task:
+        horizon, freq, seasonality, timestamp_column, quantile_levels = 8, "H", 24, "timestamp", list(EF.LEVELS)
+        def load_full_dataset(self): pass
+        def iter_windows(self): return [Window(), Window()]
+
+    monkeypatch.setitem(sys.modules, "datasets", types.SimpleNamespace(
+        DatasetDict=dict, Dataset=types.SimpleNamespace(from_dict=lambda columns: columns)))
+    model = Model(2.0)
+    said, info = EF.predict_task_items(model, Task(), "cpu", 8, flip=False, mixture=True)
+    assert info["rates"] == {"2": 1.0}
+    fitted = len(model.asked)
+    for window in said:                                # the item of 20 steps is too short for the rate: read as it is
+        assert [float(m[0]) for m in window["target"]["predictions"]] == [5.0, 5.0, 4.0]
+    assert sum(w == 2.0 and n == 4 for w, _, n in model.asked[fitted // 2:]) >= 2         # fitted once, read at each window
+    said, info = EF.predict_task_items(Model(2.0), Task(), "cpu", 8, flip=False)
+    assert "rates" not in info and [float(m[0]) for m in said[0]["target"]["predictions"]] == [4.0] * 3

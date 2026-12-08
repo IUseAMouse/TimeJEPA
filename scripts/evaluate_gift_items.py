@@ -6,7 +6,8 @@ the season of the config (frequency.gift_season), and the forecasts are scored a
 evaluate_gift.py scores them: the same instances, the same sums, the same result files.
 
     python scripts/evaluate_gift_items.py --model <export> --gift <GIFT-Eval root> --out <folder> \
-        [--support floor,round,start,steps,shut,rest,counter] [--frame level] [--raw] [--configs a/H/short,...]
+        [--support floor,round,start,steps,shut,rest,counter] [--frame level] [--mixture] [--raw] \
+        [--configs a/H/short,...]
 
 Writes per_config.json (a config in it is not read again), all_results.csv (the rows of the
 leaderboard) and summary.json (the two aggregates against Seasonal Naive).
@@ -95,6 +96,7 @@ def main():
     ap.add_argument("--name", default=None, help="model name written in the results")
     ap.add_argument("--support", default="", help="as in evaluate_fev.py")
     ap.add_argument("--frame", default="", help="as in evaluate_fev.py")
+    ap.add_argument("--mixture", action="store_true", help="as in evaluate_fev.py")
     ap.add_argument("--raw", action="store_true", help="no flip of the targets")
     ap.add_argument("--configs", default="", help="comma-separated configs to keep")
     ap.add_argument("--batch-size", type=int, default=64)
@@ -121,7 +123,7 @@ def main():
         t0 = time.monotonic()
         data = gift.load_config(a.gift, config, multivariate=True)
         results[config] = r = evaluate_config(model, config, data, device, a.batch_size, flip=not a.raw,
-                                              support=a.support, tried=tried)
+                                              support=a.support, tried=tried, mixture=a.mixture)
         per.write_text(json.dumps(results, indent=1))
         logger.info(f"[{i + 1}/{len(configs)}] {config}: MASE {r['model']['MASE']:.3f} CRPS {r['model']['CRPS']:.3f} "
                     f"({r['n_instances']} inst, {time.monotonic() - t0:.0f}s)")
@@ -129,6 +131,7 @@ def main():
     (a.out / "all_results.csv").write_text("\n".join(rows) + "\n")
     metrics = {c: r["model"] for c, r in results.items()}
     summary = {"model": name, "n_configs": len(results), "support": a.support, "frame": a.frame, "flip": not a.raw,
+               "mixture": a.mixture,
                "vs_official_seasonal_naive": gift.aggregate(metrics, gift.official_seasonal_naive()),
                "vs_local_seasonal_naive": gift.aggregate(
                    metrics, {c: r["seasonal_naive_local"] for c, r in results.items()})}
