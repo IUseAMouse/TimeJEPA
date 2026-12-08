@@ -464,6 +464,50 @@ def echoes(past, future, ys):
     return [r[:len(past)] for r in rows], [r[len(past):] for r in rows]
 
 
+COUNTER_SPANS, COUNTER_EVEN = 16, 0.1
+
+
+def replayed(y, h: int) -> Optional[np.ndarray]:
+    """A counter that starts again at even spans, forecast by its own past [h, Q]; None for any
+    other series. A counter: over the 200 steps or more that follow its last missing value, 6
+    steps in 10 within 0.4 to 1.6 of its usual climb, 8 falls or more of 1.5 climbs or more that
+    bring it back within 12 climbs of its lowest value, the deviation of the last COUNTER_SPANS
+    spans between its falls within COUNTER_EVEN of their mean. Each of its last COUNTER_SPANS
+    gaps between falls longer than the climb under way is replayed from the last value, the
+    usual climb at each step then the falls and gaps that followed it, where they cover the
+    horizon: the quantiles are those of these paths."""
+    y = np.asarray(y, dtype=np.float64)
+    y = y[np.flatnonzero(~np.isfinite(y))[-1] + 1:] if not np.isfinite(y).all() else y
+    steps = np.diff(y)
+    if len(y) < 200 or (steps > 0).sum() < 50:
+        return None
+    climb = np.median(steps[steps > 0])
+    falls = np.flatnonzero(steps < -1.5 * climb)
+    first = np.r_[True, np.diff(falls) > 1]                                          # a fall of several steps is one
+    if (((steps > 0.4 * climb) & (steps < 1.6 * climb)).mean() < 0.6 or falls.size < 8
+            or np.median(y[falls[np.r_[first[1:], True]] + 1]) - y.min() > 12 * climb):
+        return None
+    spans = np.diff(falls[first])[-COUNTER_SPANS:]
+    if spans.size < 2 or spans.std() > COUNTER_EVEN * spans.mean():
+        return None
+    gaps, since = np.diff(falls), len(y) - 2 - falls[-1]
+    paths = []
+    for i in range(max(0, len(gaps) - COUNTER_SPANS), len(gaps)):
+        if gaps[i] <= since + 1:
+            continue
+        level, t, path = y[-1], since + 1, []
+        while len(path) < h and i < len(gaps):
+            t += 1
+            if t > gaps[i]:
+                level, t, i = y[falls[i + 1] + 1], 1, i + 1
+            else:
+                level += climb
+            path.append(level)
+        if len(path) == h:                                                           # the gaps that followed it cover the horizon
+            paths.append(path)
+    return np.quantile(np.asarray(paths), LEVELS, axis=0).T if paths else None
+
+
 KIN, KIN_TAIL, KIN_POOL, KIN_SHARED = 4, 1024, 256, 64
 
 
@@ -536,50 +580,122 @@ def item_cadences(model, x, fut, roles, w: float) -> torch.Tensor:
 FACTORS, HELD_ITEMS = (1 / 16, 1 / 4, 1, 4, 16, 64), 256
 
 
-def held_out_cadence(model, items, roles, w: float, h: int, size: int) -> float:
-    """The cadence the items of a window are read at: among w and the cadences FACTORS times it
-    within the range of the model, the one under which the last h steps of their contexts,
-    forecast from what stands before them (the rows known in advance given over those steps),
-    have the lowest quantile loss, each target over its own deviation, averaged over the
-    targets of HELD_ITEMS items at most. `items`: (rows [V, T], ...) as predict_task_items
-    builds them; `roles` [V] on the device of the model."""
+def fans_of(model, x, fut, w, roles, h: int, apart: bool = False):
+    """Quantiles [B, V, h, Q] of the model for the items x [B, V, L] and what is known ahead of
+    them fut [B, V, h]; `apart`: each row read alone, an item of one target."""
+    if not apart:
+        return model.forecast_items(x, n=h, w=w, roles=roles, future=fut)["quantiles_denorm"]
+    alone = model.forecast_items(x.flatten(0, 1)[:, None], n=h, w=w.repeat_interleave(x.shape[1]), roles=roles[:1],
+                                 future=fut.flatten(0, 1)[:, None])["quantiles_denorm"]
+    return alone.unflatten(0, tuple(x.shape[:2]))[:, :, 0]
+
+
+def held_out_losses(model, held, roles, w: float, h: int, size: int, support: str = "") -> np.ndarray:
+    """Quantile loss of the last h steps of each of `held` (rows [V, T]), forecast from what stands
+    before them (the rows known in advance given over those steps; levelled, or each target read
+    apart, under `support`), each target over its own deviation [len(held), targets]; missing
+    where a target has none. `roles` [V] on the device of the model."""
     from timessm.conditioned import KNOWN
     from timessm.patched import TARGET
 
+    target, known = ((roles == r).cpu().numpy() for r in (TARGET, KNOWN))
+    losses = []
+    for j in range(0, len(held), size):
+        chunk = held[j:j + size]
+        width = max(r.shape[1] for r in chunk) - h
+        x = np.full((len(chunk), len(target), width), np.nan, dtype=np.float32)
+        for b, r in enumerate(chunk):
+            x[b, :, width + h - r.shape[1]:] = levelled(r[:, :-h], support)
+        ahead = np.stack([np.where(known[:, None], r[:, -h:], np.nan) for r in chunk]).astype(np.float32)
+        truth = np.stack([r[target, -h:] for r in chunk]).astype(np.float64)
+        with torch.no_grad():
+            fan = fans_of(model, torch.from_numpy(x).to(roles.device), torch.from_numpy(ahead).to(roles.device),
+                          torch.full((len(chunk),), float(w), device=roles.device), roles, h, "apart" in support.split(","))
+        miss = truth[..., None] - fan.double().cpu().numpy()[:, target]
+        with np.errstate(invalid="ignore", divide="ignore"), warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            loss = (np.nanmean(np.maximum(LEVELS * miss, (LEVELS - 1) * miss), (-2, -1))
+                    / np.stack([np.nanstd(r[target, :-h], -1) for r in chunk]))
+        losses.append(np.where(np.isfinite(loss), loss, np.nan))
+    return np.concatenate(losses)
+
+
+def held_out_cadence(model, items, roles, w: float, h: int, size: int) -> float:
+    """The cadence the items of a window are read at: among w and the cadences FACTORS times it
+    within the range of the model, the one under which the last h steps of their contexts have
+    the lowest loss (held_out_losses), averaged over the targets of HELD_ITEMS items at most.
+    `items`: (rows [V, T], ...) as predict_task_items builds them; `roles` [V] on the device of
+    the model."""
     lo, hi = model.delta_range
     grid = [w * f for f in FACTORS if f == 1 or lo <= w * f <= hi]
-    target, known = ((roles == r).cpu().numpy() for r in (TARGET, KNOWN))
     held = sorted((it[0] for it in items if it[0].shape[1] >= h + 2 * model.patch), key=lambda r: r.shape[1])
     held = held[::-(-len(held) // HELD_ITEMS) or 1]
     if len(grid) == 1 or not held:
         return w
-    losses = []
-    for g in grid:
-        total, n = 0.0, 0
-        for j in range(0, len(held), size):
-            chunk = held[j:j + size]
-            width = max(r.shape[1] for r in chunk) - h
-            x = np.full((len(chunk), len(target), width), np.nan, dtype=np.float32)
-            for b, r in enumerate(chunk):
-                x[b, :, width + h - r.shape[1]:] = r[:, :-h]
-            ahead = np.stack([np.where(known[:, None], r[:, -h:], np.nan) for r in chunk]).astype(np.float32)
-            truth = np.stack([r[target, -h:] for r in chunk]).astype(np.float64)
-            with torch.no_grad():
-                fan = model.forecast_items(torch.from_numpy(x).to(roles.device), n=h,
-                                           w=torch.full((len(chunk),), float(g), device=roles.device),
-                                           roles=roles, future=torch.from_numpy(ahead).to(roles.device))
-            miss = truth[..., None] - fan["quantiles_denorm"].double().cpu().numpy()[:, target]
-            with np.errstate(invalid="ignore", divide="ignore"), warnings.catch_warnings():
-                warnings.simplefilter("ignore", RuntimeWarning)
-                loss = np.nanmean(np.maximum(LEVELS * miss, (LEVELS - 1) * miss), (-2, -1)) / np.nanstd(x[:, target], -1)
-            total, n = total + loss[np.isfinite(loss)].sum(), n + int(np.isfinite(loss).sum())
-        losses.append(total / n if n else np.inf)
-    return grid[int(np.argmin(losses))]
+    losses = [held_out_losses(model, held, roles, g, h, size) for g in grid]
+    return grid[int(np.argmin([np.nanmean(one) if np.isfinite(one).any() else np.inf for one in losses]))]
+
+
+HELD_SURE = 1.64
+
+
+def held_ends(items, h: int, patch: int, count: int):
+    """The held-out ends of the history of a window: the rows of each item [V, T], then cut h steps
+    earlier and so on, the last h steps of each being what is forecast from what stands before
+    them; `count` ends over the window or more, 32 of an item and HELD_ITEMS in all at most."""
+    ends = min(32, -(-count // len(items)))
+    held = sorted((rows[:, :rows.shape[1] - k * h] for rows, _, _ in items for k in range(ends)
+                   if rows.shape[1] - k * h >= h + 2 * patch), key=lambda r: r.shape[1])
+    return held[::-(-len(held) // HELD_ITEMS) or 1]
+
+
+def gain(one: np.ndarray, other: np.ndarray):
+    """Mean and standard error of the log of the ratio of the losses `one` to the losses `other`
+    of the same held-out ends (held within 3 of zero), over ends and targets; (0, inf) under two."""
+    with np.errstate(invalid="ignore", divide="ignore"):
+        logs = np.clip(np.log(one / other), -3, 3)
+    logs = logs[np.isfinite(logs)]
+    return (float(logs.mean()), float(logs.std(ddof=1) / np.sqrt(logs.size))) if logs.size > 1 else (0.0, float("inf"))
+
+
+def lower(one: np.ndarray, other: np.ndarray) -> bool:
+    """Whether the losses `one` lie under the losses `other` of the same held-out ends: the mean
+    of gain under zero by HELD_SURE of its standard errors or more."""
+    mean, error = gain(one, other)
+    return mean + HELD_SURE * error < 0
+
+
+def held_out_frame(model, held, roles, w: float, h: int, size: int, tried):
+    """How the items of a window are read, and the gain of each way tried (mean, standard error):
+    their whole context, unless frames of `tried` have a lower loss over the held-out ends (lower),
+    the lowest of them then. A number of steps: the causal frame of the model looks back over them
+    only (where a context is longer); "level": the context is levelled (--support level). With
+    "apart" in `tried`, each target of an item of targets alone is then read without the others
+    if that lowers the loss under the frame kept. The gains of the frames are over the whole
+    context, that of "apart" over the frame kept. Leaves the model in the frame kept; returns
+    (frame, apart, gains)."""
+    from timessm.patched import TARGET
+
+    kept, apart, model.norm_window, seen = None, False, None, {}
+    whole = least = held_out_losses(model, held, roles, w, h, size)
+    for frame in tried:
+        if frame == "apart" or frame != "level" and all(r.shape[1] - h <= frame for r in held):
+            continue
+        model.norm_window = None if frame == "level" else frame
+        loss = held_out_losses(model, held, roles, w, h, size, "level" if frame == "level" else "")
+        seen[str(frame)] = [round(v, 4) for v in gain(loss, whole)]
+        if lower(loss, whole) and gain(loss, least)[0] < 0:
+            kept, least = frame, loss
+    model.norm_window = None if kept == "level" else kept
+    if "apart" in tried and len(roles) > 1 and bool((roles == TARGET).all()):
+        loss = held_out_losses(model, held, roles, w, h, size, "level,apart" if kept == "level" else "apart")
+        seen["apart"], apart = [round(v, 4) for v in gain(loss, least)], lower(loss, least)
+    return kept, apart, seen
 
 
 def predict_task_items(model, task, device, batch_rows: int, flip: bool = True,
                        regress: bool = False, support: str = "", calendar: bool = False,
-                       cadence: str = "season", frames: Sequence[Optional[int]] = ()):
+                       cadence: str = "season", frames: Sequence[Optional[int]] = (), tried: Sequence = ()):
     """Predictions of a conditioned model for every window of a fev task: each item read
     whole (targets, known and past covariates). `regress`: the in-context regression on the
     rows given in advance, on top (items_regress). `calendar`: the calendar of its dates is
@@ -587,9 +703,13 @@ def predict_task_items(model, task, device, batch_rows: int, flip: bool = True,
     item is read at the cadence its own context designates (item_cadences); "held": the task
     is read at the cadence the held-out end of the contexts of its first window designates
     (held_out_cadence). With "echo" in `support`, each target of an item is read beside
-    itself one year back, a row known in advance (echoes), where an item of the window has one;
+    itself one year back, a row known in advance (echoes), in the tasks where the held-out ends
+    of the first window are forecast better so (lower);
     with "kin", an item of one target beside the series of its window that moved most like it
-    (with_kin)."""
+    (with_kin); with "counter", a counter that starts again at even spans is forecast by its
+    own past (replayed). `tried`: the ways the items of a window may be read rather than whole
+    over their whole context, chosen at each window on the held-out ends of the history it gives
+    (held_out_frame)."""
     import datasets
     from timessm.conditioned import KNOWN
     from timessm.patched import PAST_COVARIATE, TARGET
@@ -600,6 +720,8 @@ def predict_task_items(model, task, device, batch_rows: int, flip: bool = True,
     w_item = 1.0 if season is None else frequency_mod.delta_scale(season, *model.delta_range)
     max_len = model.input_length
     info = {"season": season, "forecasts": 0, "fallbacks": 0, "rows_per_item": 0}
+    if tried:
+        model.norm_window = None
     phase = max(1, int(task.seasonality)) if "depart" in support.split(",") else 0
     if regress:
         info["corrected"] = 0
@@ -630,11 +752,31 @@ def predict_task_items(model, task, device, batch_rows: int, flip: bool = True,
                 back = echoes(row[task.timestamp_column], nxt[task.timestamp_column], ys)
                 rows, ahead = rows + back[0], ahead + back[1]
             items.append((np.stack(rows), np.stack(ahead), bases))
-        own = len(roles) + (len(dated[0]) if calendar else 0)
-        if not any(np.isfinite(rows[own:, -max_len:]).any() for rows, _, _ in items):
-            items = [(rows[:own], ahead[:own], bases) for rows, ahead, bases in items]
         items = [(rows[:, -max_len:], ahead, bases) for rows, ahead, bases in items]
+        own = len(roles) + (len(dated[0]) if calendar else 0)
         roles += [KNOWN] * (len(items[0][0]) - len(roles))
+        alone = lambda held: ([r[:own] for r in held], torch.tensor(roles[:own], device=device), float(w_item), h,
+                              max(1, batch_rows // own))
+        frame, apart = None, False
+        if tried:                                   # chosen again at each window, on the history it gives alone
+            model.norm_window = None
+            if held := held_ends(items, h, model.patch, HELD_ITEMS):
+                frame, apart, info["held"] = held_out_frame(model, *alone(held), tried)
+            way = str(frame) + "+apart" * apart
+            info["ways"] = {**info.get("ways", {}), way: info.get("ways", {}).get(way, 0) + 1}
+        framed = support + ",level" * (frame == "level") + ",apart" * apart
+        if len(roles) > own:
+            if "echo" not in info and apart:
+                info["echo"] = False
+            if "echo" not in info:
+                held = held_ends(items, h, model.patch, HELD_ITEMS)
+                mean, error = gain(held_out_losses(model, held, torch.tensor(roles, device=device), float(w_item), h,
+                                                   max(1, batch_rows // len(roles)), framed),
+                                   held_out_losses(model, *alone(held), framed)) if held and any(
+                    np.isfinite(rows[own:]).any() for rows, _, _ in items) else (0.0, float("inf"))
+                info["echo"], info["held"] = mean + HELD_SURE * error < 0, {**info.get("held", {}), "echo": [round(mean, 4), round(error, 4)]}
+            if not info["echo"]:
+                items, roles = [(rows[:own], ahead[:own], bases) for rows, ahead, bases in items], roles[:own]
         if kin and len(items) > 1:
             items, roles = with_kin(items, ends), roles + [PAST_COVARIATE] * KIN
         info["rows_per_item"] = len(roles)
@@ -651,7 +793,7 @@ def predict_task_items(model, task, device, batch_rows: int, flip: bool = True,
             width = max(items[i][0].shape[1] for i in chunk)
             x = np.full((len(chunk), len(roles), width), np.nan, dtype=np.float32)
             for b, i in enumerate(chunk):
-                x[b, :, width - items[i][0].shape[1]:] = levelled(items[i][0], support)
+                x[b, :, width - items[i][0].shape[1]:] = levelled(items[i][0], framed)
             x = torch.from_numpy(x).to(device)
             fut = torch.from_numpy(np.stack([items[i][1] for i in chunk])).to(device)
             w = torch.full((len(chunk),), float(w_item), device=device)
@@ -669,11 +811,10 @@ def predict_task_items(model, task, device, batch_rows: int, flip: bool = True,
                 for f, win in views:
                     if frames:
                         model.norm_window = win
-                    one = model.forecast_items(x, n=h, w=f * w, roles=role_t, future=fut)["quantiles_denorm"].double()
+                    one = fans_of(model, x, fut, f * w, role_t, h, apart).double()
                     if flip:
-                        mirrored = model.forecast_items(torch.where(is_target, -x, x), n=h, w=f * w,
-                                                        roles=role_t, future=fut)
-                        one = 0.5 * (one - mirrored["quantiles_denorm"].double().flip(-1))
+                        mirrored = fans_of(model, torch.where(is_target, -x, x), fut, f * w, role_t, h, apart)
+                        one = 0.5 * (one - mirrored.double().flip(-1))
                     quants = quants + one / len(views)
             quants = quants[:, :len(targets)].cpu().numpy()
             if regress:
@@ -687,6 +828,8 @@ def predict_task_items(model, task, device, batch_rows: int, flip: bool = True,
         for (rows, ahead, bases), fan in zip(items, fans):
             for k, c in enumerate(targets):
                 one = fan[k]
+                if "counter" in support.split(",") and bases[k] is None and (played := replayed(rows[k], h)) is not None:
+                    one, info["counters"] = played, info.get("counters", 0) + 1
                 if not np.isfinite(one).all():
                     one = last_value(rows[k], h, q_out)
                     info["fallbacks"] += 1
@@ -748,17 +891,25 @@ def main():
                     help="comma-separated rates (1 the series as it is, 0.5 twice as fine): every "
                          "series is read at each and the forecasts averaged evenly, nothing fitted")
     ap.add_argument("--support", default="",
-                    help="floor, round, start, steps, shut, rest, depart, echo, kin, level or shift, joined by commas: a series never negative "
+                    help="floor, round, start, steps, shut, rest, depart, echo, counter, kin, level or shift, joined by commas: a series never negative "
                          "is not forecast below 0, a series of whole values is forecast in whole values, "
                          "a series that opens on zeros is read from its first value, a series that "
                          "never falls is read by its steps, an item is forecast at 0 where a known flag "
                          "takes a value under which its target was always 0, a series that rests at its "
                          "lowest (highest) value is not forecast below (above) it, a covariate of categories "
                          "is given as how far the target stood from the level of its phase where each occurred, "
-                         "each target of an item is read beside itself one year back where its year holds 128 steps or more, "
+                         "each target of an item is read beside itself one year back where its year holds 128 steps or more "
+                         "and the held-out ends of the history of the first window of the task are forecast better so, "
+                         "a counter that starts again at even spans is forecast by replaying its own gaps between falls, "
                          "an item of one target is read beside the 4 series of its window that moved most like it, "
                          "a long context is read block by block at the level and spread of its end (level) or "
                          "at its level (shift)")
+    ap.add_argument("--frame", default="",
+                    help="ways a model that reads items may read those of a window rather than whole over their "
+                         "whole context, joined by commas: steps its causal frame looks back over, level (--support "
+                         "level), apart (each target of an item of targets alone read without the others); tried at "
+                         "each window on the held-out ends of the history it gives, the best of those under which "
+                         "they are forecast better is kept")
     ap.add_argument("--cadence", default="season", choices=("season", "context", "held", "spread"),
                     help="the cadence a model that reads items is told: that of the task's season; "
                          "context: for each item the one, among it and coarser ones, under which the "
@@ -787,6 +938,9 @@ def main():
     device = torch.device(a.device)
     model, items = load_model(a.model, a.graft, a.alone)
     model = model.to(device).eval()
+    tried = [int(v) if v.isdigit() else v for v in a.frame.split(",") if v]
+    if any(isinstance(v, int) and (not hasattr(model, "norm_window") or v % model.patch) for v in tried):
+        ap.error("a number of steps in --frame needs a model whose causal frame takes a window, and a multiple of its patch")
     frames = [int(v) or None for v in a.norm_window.split(",") if v]
     if frames:
         if not hasattr(model, "norm_window") or any(v and v % model.patch for v in frames):
@@ -821,7 +975,8 @@ def main():
                                                    regress=a.covariates == "regress",
                                                    support=a.support, calendar=a.calendar,
                                                    cadence=a.cadence,
-                                                   frames=frames if len(frames) > 1 else ())
+                                                   frames=frames if len(frames) > 1 else (),
+                                                   tried=tried)
         else:
             predictions, info = predict_task(model, task, a.stack, device, a.batch_size,
                                              a.covariates, a.selection_series, a.support,

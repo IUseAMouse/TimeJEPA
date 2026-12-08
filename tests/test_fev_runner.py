@@ -326,16 +326,20 @@ def test_an_item_is_read_beside_its_echo_where_an_item_of_the_window_has_a_year_
         return Task()
 
     class Model:
-        input_length, delta_range = 600, (1 / 64, 8.0)
+        input_length, delta_range, patch, reads = 600, (1 / 64, 8.0), 16, True
         def forecast_items(self, x, n, w, roles, future):
             seen.append((x.clone(), roles.clone(), future.clone()))
-            return {"quantiles_denorm": torch.ones(x.shape[0], x.shape[1], n, len(EF.LEVELS))}
+            out = torch.ones(x.shape[0], x.shape[1], n, len(EF.LEVELS))
+            if self.reads and x.shape[1] > 1:                                    # the target as its echo says it: 365 above
+                out[:, 0] = (future[:, 1] + 365)[..., None]
+            return {"quantiles_denorm": out}
 
     monkeypatch.setitem(sys.modules, "datasets", types.SimpleNamespace(
         DatasetDict=dict, Dataset=types.SimpleNamespace(from_dict=lambda columns: columns)))
     read = lambda lengths, support: (seen.clear(), EF.predict_task_items(Model(), task(lengths), "cpu", 8, flip=False, support=support))[1][1]
-    assert read([900, 200], "floor,echo")["rows_per_item"] == 2
-    (x, roles, fut), = seen
+    assert read([900, 200], "floor,echo") == {"season": 7, "forecasts": 2, "fallbacks": 1, "rows_per_item": 2, "steps": 0, "echo": True,
+                                              "held": {"echo": [-3.0, 0.0]}}
+    x, roles, fut = seen[-1]                                                     # after the held-out ends of the history
     assert roles.tolist() == [TARGET, KNOWN] and x.shape == (2, 2, 600)
     long = int(torch.argmax(torch.isfinite(x[:, 0]).sum(-1)))                    # the item of 900 days, its last 600 read
     back = x[long, 0].numpy() - 365                                              # itself, 365 steps back, where it had begun
@@ -345,6 +349,12 @@ def test_an_item_is_read_beside_its_echo_where_an_item_of_the_window_has_a_year_
     # No item of the window has a year behind it, or the echo is not asked for: the items as they are.
     assert read([200, 300], "floor,echo")["rows_per_item"] == 1 and seen[0][0].shape[1] == 1
     assert read([900, 200], "floor")["rows_per_item"] == 1 and seen[0][0].shape[1] == 1
+    # A model the echo does not help over the held-out ends of the history is not given it.
+    monkeypatch.setattr(Model, "reads", False)
+    assert read([900, 200], "floor,echo")["echo"] is False and seen[-1][0].shape[1] == 1 and len(seen) > 1
+    # A history too short to hold an end out is read whole, nothing chosen.
+    info = EF.predict_task_items(Model(), task([30, 20]), "cpu", 8, flip=False, support="floor", tried=[64, "level"])[1]
+    assert info["ways"] == {"None": 1} and "held" not in info
 
 
 def test_an_item_is_read_beside_the_series_of_its_window_that_moved_most_like_it(monkeypatch):
@@ -405,3 +415,76 @@ def test_an_item_is_read_beside_the_series_of_its_window_that_moved_most_like_it
     np.testing.assert_array_equal(x[3, 1].numpy(), series[3])
     seen.clear()
     assert EF.predict_task_items(Model(), Task(), "cpu", 64, flip=False, support="floor")[1]["rows_per_item"] == 1
+
+
+def test_a_counter_that_starts_again_at_even_spans_is_forecast_by_its_own_past():
+    import numpy as np
+    rng = np.random.default_rng(0)
+
+    def counter(spans, n=1200, fall=2):
+        y, level, left, k = [], 0.0, spans[0], 0
+        while len(y) < n:
+            if left == 0:
+                for j in range(fall):                                            # a fall of `fall` steps, back to 0
+                    level -= level / (fall - j)
+                    y.append(level)
+                k += 1
+                left = spans[k % len(spans)]
+            else:
+                level, left = level + 3.0, left - 1
+                y.append(level)
+        return np.asarray(y[:n], dtype=np.float32)
+
+    even = counter([50])
+    fan = EF.replayed(even[:1000], 60)
+    assert fan.shape == (60, len(EF.LEVELS)) and np.abs(fan - even[1000:1060, None]).max() < 1e-3
+    near = counter(list(50 + rng.integers(-2, 3, 40)))                           # spans within two steps of 50
+    fan = EF.replayed(near[:1000], 60)
+    mid = fan[:, len(EF.LEVELS) // 2]
+    assert (np.abs(mid - near[1000:1060]) < 6.01).mean() > 0.9 and (np.diff(fan, axis=1) >= 0).all()   # two climbs off at most, but at the fall
+    # Anything else is left to the model: uneven spans, a series with a missing value near its end, a walk.
+    assert EF.replayed(counter(list(rng.integers(10, 120, 60)))[:1000], 60) is None
+    assert EF.replayed(np.r_[even[:900], np.nan, even[901:1000]], 60) is None
+    assert EF.replayed(np.cumsum(rng.normal(size=1000)), 60) is None
+
+
+def test_a_task_is_read_in_the_frame_under_which_the_held_out_ends_of_its_history_are_forecast_best():
+    import numpy as np
+    import torch
+    from timessm.patched import TARGET
+
+    class Model:
+        patch, norm_window, best = 16, None, 64
+        def forecast_items(self, x, n, w, roles, future):
+            said = 5.0 if self.norm_window == self.best else 4.0
+            return {"quantiles_denorm": torch.full((x.shape[0], x.shape[1], n, len(EF.LEVELS)), said)}
+
+    row = np.r_[np.arange(196) % 7, [5.0] * 4].astype(np.float32)[None]                   # what follows the context: 5
+    items = [(row, None, None), (row[:, 40:], None, None)]
+    held = EF.held_ends(items, 4, 16, 64)
+    assert len(held) == 64 and {r.shape[1] for r in held} == {200 - 4 * k for k in range(32)} | {160 - 4 * k for k in range(32)}
+    roles, model = torch.tensor([TARGET]), Model()
+    frame, apart, seen = EF.held_out_frame(model, [row, row[:, 40:]], roles, 1.0, 4, 8, [32, 64, "level", "apart"])
+    assert frame == 64 and model.norm_window == 64 and not apart and seen == {"32": [0.0, 0.0], "64": [-3.0, 0.0], "level": [0.0, 0.0]}
+    class Two(Model):                                                                     # two frames are better, 32 the more so
+        def forecast_items(self, x, n, w, roles, future):
+            said = {32: 5.0, 64: 4.5}.get(self.norm_window, 4.0)
+            return {"quantiles_denorm": torch.full((x.shape[0], x.shape[1], n, len(EF.LEVELS)), said)}
+
+    for order in ([32, 64], [64, 32]):
+        assert EF.held_out_frame(Two(), [row, row[:, 40:]], roles, 1.0, 4, 8, order)[0] == 32
+    model.best = 512                                                                      # longer than any context: not tried
+    assert EF.held_out_frame(model, [row, row[:, 40:]], roles, 1.0, 4, 8, [32, 512, "level"])[0] is None and model.norm_window is None
+
+    class Crowded(Model):                                                                 # right only for a target read alone
+        def forecast_items(self, x, n, w, roles, future):
+            assert w.shape == (x.shape[0],) and future.shape[:2] == x.shape[:2]
+            return {"quantiles_denorm": torch.full((x.shape[0], x.shape[1], n, len(EF.LEVELS)), 5.0 if x.shape[1] == 1 else 4.0)}
+
+    pair = [np.concatenate([row, row]), np.concatenate([row, row])[:, 40:]]
+    frame, apart, seen = EF.held_out_frame(Crowded(), pair, torch.tensor([TARGET, TARGET]), 1.0, 4, 8, [64, "apart"])
+    assert frame is None and apart and seen == {"64": [0.0, 0.0], "apart": [-3.0, 0.0]}
+    fans = EF.fans_of(Crowded(), torch.zeros(3, 2, 32), torch.zeros(3, 2, 4), torch.ones(3), torch.tensor([TARGET, TARGET]), 4, apart=True)
+    assert fans.shape == (3, 2, 4, len(EF.LEVELS)) and (fans == 5).all()
+    assert EF.lower(np.array([1.0, 1.1, 0.9, 1.0]), np.array([2.0, 2.1, 2.0, 1.9]))
+    assert not EF.lower(np.array([1.0, 3.0, 0.5, 2.0]), np.array([1.1, 2.0, 1.0, 1.5]))   # lower on average, not surely
