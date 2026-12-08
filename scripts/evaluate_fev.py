@@ -36,8 +36,9 @@ below 0 for a series that never was, whole values for a series of whole values. 
 too, a series that opens on a run of zeros is read from its first value; with `steps`, a series
 that never falls (a running total) is read by its steps and its fan summed from its last value;
 with `shut`, an item read whole is forecast at 0 where a flag known in advance takes a value under
-which its target was always 0 (a shop said closed). Off by default: the published stack does none
-of these.
+which its target was always 0 (a shop said closed); with `rest`, a series that stands at its lowest
+value on a hundredth of its steps or more is not forecast below it, nor above its highest value
+likewise. Off by default: the published stack does none of these.
 
 `--calendar` gives a model that reads items the calendar of each item's dates, as rows known in
 advance: where each instant stands in its day, its week and its year, the rows the trunk is
@@ -117,13 +118,25 @@ def last_value(context: np.ndarray, h: int, q: int) -> np.ndarray:
     return np.full((h, q), seen[-1] if seen.size else 0.0, dtype=np.float64)
 
 
+REST = 0.01             # the share of its steps a series stands at its lowest (highest) value for it to rest there
+
+
 def in_support(fan: np.ndarray, context: np.ndarray, support: str) -> np.ndarray:
     """A fan [h, levels] kept within what the context of its series shows (`--support`):
     with "floor", nothing below 0 for a series that never was; with "round", whole values
-    for a series of whole values."""
+    for a series of whole values; with "rest", nothing below the lowest value of a series
+    that stood at it on REST of its steps or more (8 at least: the 0 of a series shifted and
+    scaled, an idle level), and nothing above its highest value likewise (a cap)."""
     seen = context[np.isfinite(context)]
     if "floor" in support and seen.size and seen.min() >= 0:
         fan = np.maximum(fan, 0.0)
+    if "rest" in support and seen.size:
+        lo, hi = seen.min(), seen.max()
+        need = max(8, REST * seen.size)
+        if lo < hi and (seen == lo).sum() >= need:
+            fan = np.maximum(fan, lo)
+        if lo < hi and (seen == hi).sum() >= need:
+            fan = np.minimum(fan, hi)
     if "round" in support and seen.size and (seen == np.round(seen)).all():
         fan = np.round(fan)
     return fan
@@ -603,11 +616,12 @@ def main():
                     help="comma-separated rates (1 the series as it is, 0.5 twice as fine): every "
                          "series is read at each and the forecasts averaged evenly, nothing fitted")
     ap.add_argument("--support", default="",
-                    help="floor, round, start, steps, shut, joined by commas: a series never negative "
+                    help="floor, round, start, steps, shut, rest, joined by commas: a series never negative "
                          "is not forecast below 0, a series of whole values is forecast in whole values, "
                          "a series that opens on zeros is read from its first value, a series that "
                          "never falls is read by its steps, an item is forecast at 0 where a known flag "
-                         "takes a value under which its target was always 0")
+                         "takes a value under which its target was always 0, a series that rests at its "
+                         "lowest (highest) value is not forecast below (above) it")
     ap.add_argument("--cadence", default="season", choices=("season", "context", "held", "spread"),
                     help="the cadence a model that reads items is told: that of the task's season; "
                          "context: for each item the one, among it and coarser ones, under which the "

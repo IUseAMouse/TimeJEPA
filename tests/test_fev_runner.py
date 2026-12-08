@@ -51,6 +51,21 @@ def test_a_forecast_stays_within_what_its_context_shows():
     np.testing.assert_array_equal(EF.in_support(fan, np.array([np.nan]), "floor,round"), fan)
 
 
+def test_a_series_that_rests_at_its_lowest_or_highest_value_is_not_forecast_beyond_it():
+    import numpy as np
+    rng = np.random.default_rng(0)
+    idle = rng.normal(0.5, 1.0, 1000).clip(-0.7, None)                  # a count shifted and scaled: it rests at -0.7
+    capped = rng.normal(0.0, 1.0, 1000).clip(None, 1.5)                 # a gauge that saturates at 1.5
+    free = rng.normal(0.0, 1.0, 1000)
+    once = free.copy()
+    once[:7] = once.min()                                               # 7 steps at its lowest value: not a level it rests on
+    fan = np.array([[-3.0, 0.0, 3.0], [-0.9, 1.0, 1.6]])
+    np.testing.assert_array_equal(EF.in_support(fan, idle, "floor,rest"), np.maximum(fan, -0.7))
+    np.testing.assert_array_equal(EF.in_support(fan, capped, "rest"), np.minimum(fan, 1.5))
+    for series, support in ((free, "rest"), (once, "rest"), (idle, "floor,round"), (np.full(50, 4.0), "rest"), (np.array([np.nan]), "rest")):
+        np.testing.assert_array_equal(EF.in_support(fan, series, support), fan)
+
+
 def test_a_series_that_opens_on_zeros_is_read_from_its_first_value():
     import numpy as np
     late = np.array([0.0, np.nan, 0.0, 4.0, 0.0, 2.0], dtype=np.float32)
