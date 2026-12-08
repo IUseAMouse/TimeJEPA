@@ -353,17 +353,31 @@ def regress_shifts(model, contexts, feats, h: int, season, device, batch_rows: i
     return shifts, used
 
 
-def _numbers(past, future, target, single: bool):
+def _numbers(past, future, target, single: bool, phase: int = 0):
     """A covariate column over the history and (when known) the horizon, as numbers. A
     category becomes the mean of the target over the history where it occurred (smoothed
-    towards the mean of the series) when the item has one target, its code otherwise."""
+    towards the mean of the series) when the item has one target, its code otherwise. With
+    `phase` (a number of steps: the season of the task) and one target, it becomes instead how
+    far the target stood, where the category occurred, from its mean one and two seasons either
+    side at steps of the most frequent category (smoothed towards 0, which the most frequent
+    category and one never seen read)."""
     past = np.asarray(past).ravel()
     future = None if future is None else np.asarray(future).ravel()
     if past.dtype.kind in "fiub":
         return past.astype(np.float32), None if future is None else future.astype(np.float32)
     both = past.astype(str) if future is None else np.concatenate([past, future]).astype(str)
     values = sorted(set(both))
-    if single:
+    if single and phase:
+        text, table = past.astype(str), {v: 0.0 for v in values}
+        calm = (text == max(set(text), key=lambda v: (text == v).sum())) & np.isfinite(target)
+        for v in set(text):
+            gaps = []
+            for t in np.flatnonzero((text == v) & ~calm & np.isfinite(target)):
+                near = [u for u in (t + k * phase for k in (-2, -1, 1, 2)) if 0 <= u < len(text) and calm[u]]
+                if near:
+                    gaps.append(target[t] - target[near].mean())
+            table[v] = float(np.sum(gaps)) / (1.0 + len(gaps))
+    elif single:
         seen = np.isfinite(target)
         mean = float(target[seen].mean()) if seen.any() else 0.0
         table = {}
@@ -521,6 +535,7 @@ def predict_task_items(model, task, device, batch_rows: int, flip: bool = True,
     w_item = 1.0 if season is None else frequency_mod.delta_scale(season, *model.delta_range)
     max_len = model.input_length
     info = {"season": season, "forecasts": 0, "fallbacks": 0, "rows_per_item": 0}
+    phase = max(1, int(task.seasonality)) if "depart" in support.split(",") else 0
     if regress:
         info["corrected"] = 0
     predictions = []
@@ -535,11 +550,11 @@ def predict_task_items(model, task, device, batch_rows: int, flip: bool = True,
                                        support) for c in targets))
             rows, ahead = list(ys), [np.full(h, np.nan, np.float32)] * len(targets)
             for c in known:
-                ctx, fut = _numbers(row[c], nxt[c], ys[0], len(targets) == 1)
+                ctx, fut = _numbers(row[c], nxt[c], ys[0], len(targets) == 1, phase)
                 rows.append(ctx)
                 ahead.append(fut)
             for c in before:
-                rows.append(_numbers(row[c], None, ys[0], len(targets) == 1)[0])
+                rows.append(_numbers(row[c], None, ys[0], len(targets) == 1, phase)[0])
                 ahead.append(np.full(h, np.nan, np.float32))
             if calendar:
                 dated = calendar_rows(row[task.timestamp_column], nxt[task.timestamp_column])
@@ -657,13 +672,15 @@ def main():
                     help="comma-separated rates (1 the series as it is, 0.5 twice as fine): every "
                          "series is read at each and the forecasts averaged evenly, nothing fitted")
     ap.add_argument("--support", default="",
-                    help="floor, round, start, steps, shut, rest, level or shift, joined by commas: a series never negative "
+                    help="floor, round, start, steps, shut, rest, depart, level or shift, joined by commas: a series never negative "
                          "is not forecast below 0, a series of whole values is forecast in whole values, "
                          "a series that opens on zeros is read from its first value, a series that "
                          "never falls is read by its steps, an item is forecast at 0 where a known flag "
                          "takes a value under which its target was always 0, a series that rests at its "
-                         "lowest (highest) value is not forecast below (above) it, a long context is read "
-                         "block by block at the level and spread of its end (level) or at its level (shift)")
+                         "lowest (highest) value is not forecast below (above) it, a covariate of categories "
+                         "is given as how far the target stood from the level of its phase where each occurred, "
+                         "a long context is read block by block at the level and spread of its end (level) or "
+                         "at its level (shift)")
     ap.add_argument("--cadence", default="season", choices=("season", "context", "held", "spread"),
                     help="the cadence a model that reads items is told: that of the task's season; "
                          "context: for each item the one, among it and coarser ones, under which the "

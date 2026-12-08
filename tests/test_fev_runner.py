@@ -94,6 +94,27 @@ def test_a_long_context_is_given_block_by_block_at_the_level_and_spread_of_its_e
     np.testing.assert_allclose(np.nanmean(out[2, :B + B // 4]), near.mean(), rtol=1e-4)
 
 
+def test_a_category_is_given_as_how_far_the_target_stood_from_the_level_of_its_phase():
+    import numpy as np
+    rng = np.random.default_rng(0)
+    week = np.array([10.0, 12.0, 11.0, 13.0, 20.0, 30.0, 5.0])
+    target = (np.resize(week, 140) + rng.normal(0, 0.1, 140)).astype(np.float32)
+    names = np.array(["None"] * 150, dtype=object)
+    names[[17, 80]] = "fair"        # twice in the context, the target 6 above its weekday both times
+    names[45] = "strike"            # once, 8 below
+    names[145] = "fair"
+    names[147] = "eclipse"          # never seen before the horizon
+    target[[17, 80]] += 6.0
+    target[45] -= 8.0
+    ctx, fut = EF._numbers(names[:140], names[140:], target, True, 7)
+    assert (ctx[names[:140] == "None"] == 0).all() and fut[7] == 0 and (fut[[0, 1, 2, 3, 4, 6, 8, 9]] == 0).all()
+    assert ctx[17] == ctx[80] == fut[5] and abs(ctx[17] - 6.0 * 2 / 3) < 0.2       # smoothed towards 0: 2 / (1 + 2)
+    assert abs(ctx[45] + 8.0 / 2) < 0.2
+    # Without a phase, the category reads as before: the mean of the target where it occurred.
+    plain = EF._numbers(names[:140], names[140:], target, True)[0]
+    assert plain[17] > target.mean() and (plain[names[:140] == "None"] == plain[0]).all() and plain[0] != 0
+
+
 def test_a_series_that_opens_on_zeros_is_read_from_its_first_value():
     import numpy as np
     late = np.array([0.0, np.nan, 0.0, 4.0, 0.0, 2.0], dtype=np.float32)
