@@ -61,6 +61,26 @@ def test_a_series_that_opens_on_zeros_is_read_from_its_first_value():
         np.testing.assert_array_equal(EF.from_start(same, "start"), same)
 
 
+def test_a_series_that_never_falls_is_read_by_its_steps():
+    import numpy as np
+    total = np.array([np.nan, 3.0, 3.0, 5.0, 9.0, 9.0, 10.0, 14.0, 15.0, 21.0], dtype=np.float32)
+    steps, base = EF.as_steps(total, "floor,steps")
+    np.testing.assert_array_equal(steps, [np.nan, np.nan, 0.0, 2.0, 4.0, 0.0, 1.0, 4.0, 1.0, 6.0])
+    assert base == 21.0
+    # Not asked for, a series that falls once, a flat one, a short one, one that ends on a gap: read as they are.
+    fell, flat, gap = total.copy(), np.full(10, 2.0, dtype=np.float32), total.copy()
+    fell[5], gap[-1] = 8.0, np.nan
+    for same, support in ((total, "floor,round,start"), (fell, "steps"), (flat, "steps"), (total[:8], "steps"),
+                          (gap, "steps")):
+        out, none = EF.as_steps(same, support)
+        assert out is same and none is None
+    # The fan of the steps, kept at 0 or above by the floor, summed level by level from the last value.
+    fan = np.array([[-1.0, 1.0, 2.0], [0.5, 1.0, 4.0]])
+    level = EF.to_level(EF.in_support(fan, steps, "floor,steps"), base)
+    np.testing.assert_array_equal(level, [[21.0, 22.0, 23.0], [21.5, 23.0, 27.0]])
+    assert EF.to_level(fan, None) is fan
+
+
 def test_rates_given_are_read_evenly_and_nothing_is_fitted(monkeypatch):
     import types
     import numpy as np

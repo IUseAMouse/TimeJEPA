@@ -33,8 +33,9 @@ to fit them on. For the series read alone (not yet for the items read whole).
 
 `--support floor,round` keeps a forecast within what the context of its series shows: nothing
 below 0 for a series that never was, whole values for a series of whole values. With `start`
-too, a series that opens on a run of zeros is read from its first value. Off by default: the
-published stack does none of these.
+too, a series that opens on a run of zeros is read from its first value; with `steps`, a series
+that never falls (a running total) is read by its steps and its fan summed from its last value.
+Off by default: the published stack does none of these.
 
 The output is one row per task in fev's own format (Task.evaluation_summary), so
 fev.leaderboard and the result files of the fev repository compare with it directly. A task
@@ -123,6 +124,27 @@ def from_start(series: np.ndarray, support: str) -> np.ndarray:
     return series
 
 
+def as_steps(series: np.ndarray, support: str):
+    """With "steps" in `support`, a series that never falls and ends on a value (a running
+    total) is read by its steps: (the steps, its last value); (the series, None) otherwise.
+    Its fan is then that of the steps, summed level by level from that value (to_level)."""
+    seen = series[np.isfinite(series)]
+    if "steps" not in support or seen.size < 8 or not np.isfinite(series[-1]):
+        return series, None
+    moves = np.diff(seen.astype(np.float64))
+    if (moves < 0).any() or not (moves > 0).any():
+        return series, None
+    steps = np.full_like(series, np.nan)
+    steps[1:] = np.diff(series.astype(np.float64))
+    return steps, float(series[-1])
+
+
+def to_level(fan: np.ndarray, base: Optional[float]) -> np.ndarray:
+    """The fan [h, levels] of the steps of a series as that of the series, from its last value
+    `base`: each level summed over the steps, as if they missed their forecasts together."""
+    return fan if base is None else base + np.cumsum(fan, axis=0)
+
+
 def predict_task(model, task, stack: str, device, batch_size: int, covariates: str = "none",
                  selection_series: int = 0, support: str = "", rates: Sequence[float] = ()):
     """Predictions for every window of a fev task, and what the run did (weights, counts).
@@ -150,7 +172,8 @@ def predict_task(model, task, stack: str, device, batch_size: int, covariates: s
     for index, window in enumerate(task.iter_windows()):
         past, future = fev.convert_input_data(window, adapter="datasets", as_univariate=True)
         rows = list(past.with_format("numpy"))
-        contexts = [from_start(np.asarray(row["target"], dtype=np.float32), support) for row in rows]
+        contexts, bases = zip(*(as_steps(from_start(np.asarray(row["target"], dtype=np.float32), support),
+                                         support) for row in rows))
         if index == 0 and stack == "ratein" and not rates:
             # The first window has the earliest cutoff: nothing a later window scores is in it.
             weights, diag = SF.mixture_weights(model, contexts, h, season, device, batch_size,
@@ -172,14 +195,14 @@ def predict_task(model, task, stack: str, device, batch_size: int, covariates: s
             corrected += used
         columns = {"predictions": []}
         columns.update({str(q): [] for q in task.quantile_levels})
-        for context, fan, shift in zip(contexts, fans, shifts):
+        for context, base, fan, shift in zip(contexts, bases, fans, shifts):
             if fan is None or not np.isfinite(fan).all():
                 fan = last_value(context, h, len(LEVELS))
                 fallbacks += 1
             elif shift is not None and np.isfinite(shift).all():
                 fan = fan + shift[:, None]
             n_series += 1
-            fan = in_support(fan, context, support)
+            fan = to_level(in_support(fan, context, support), base)
             columns["predictions"].append(fan[:, len(LEVELS) // 2].astype(np.float64))
             out = at_levels(fan, task.quantile_levels)
             for j, q in enumerate(task.quantile_levels):
@@ -334,7 +357,8 @@ def predict_task_items(model, task, device, batch_rows: int, flip: bool = True,
         info["rows_per_item"] = len(roles)
         items = []
         for row, nxt in zip(past.with_format("numpy"), future.with_format("numpy")):
-            ys = [from_start(np.asarray(row[c], dtype=np.float32).ravel(), support) for c in targets]
+            ys, bases = zip(*(as_steps(from_start(np.asarray(row[c], dtype=np.float32).ravel(), support),
+                                       support) for c in targets))
             rows, ahead = list(ys), [np.full(h, np.nan, np.float32)] * len(targets)
             for c in known:
                 ctx, fut = _numbers(row[c], nxt[c], ys[0], len(targets) == 1)
@@ -343,7 +367,7 @@ def predict_task_items(model, task, device, batch_rows: int, flip: bool = True,
             for c in before:
                 rows.append(_numbers(row[c], None, ys[0], len(targets) == 1)[0])
                 ahead.append(np.full(h, np.nan, np.float32))
-            items.append((np.stack(rows)[:, -max_len:], np.stack(ahead)))
+            items.append((np.stack(rows)[:, -max_len:], np.stack(ahead), bases))
         fans = [None] * len(items)
         size = max(1, batch_rows // len(roles))
         order = sorted(range(len(items)), key=lambda i: items[i][0].shape[1])
@@ -373,14 +397,15 @@ def predict_task_items(model, task, device, batch_rows: int, flip: bool = True,
                 fans[i] = quants[b]
         columns = {c: {"predictions": [], **{str(q): [] for q in task.quantile_levels}}
                    for c in targets}
-        for (rows, _), fan in zip(items, fans):
+        for (rows, _, bases), fan in zip(items, fans):
             for k, c in enumerate(targets):
                 one = fan[k]
                 if not np.isfinite(one).all():
                     one = last_value(rows[k], h, q_out)
                     info["fallbacks"] += 1
                 info["forecasts"] += 1
-                one = in_support(one, rows[k], support)
+                info["steps"] = info.get("steps", 0) + (bases[k] is not None)
+                one = to_level(in_support(one, rows[k], support), bases[k])
                 columns[c]["predictions"].append(one[:, q_out // 2])
                 out = at_levels(one, task.quantile_levels)
                 for m, q in enumerate(task.quantile_levels):
@@ -434,9 +459,10 @@ def main():
                     help="comma-separated rates (1 the series as it is, 0.5 twice as fine): every "
                          "series is read at each and the forecasts averaged evenly, nothing fitted")
     ap.add_argument("--support", default="",
-                    help="floor, round, start, joined by commas: a series never negative is not "
-                         "forecast below 0, a series of whole values is forecast in whole values, "
-                         "a series that opens on zeros is read from its first value")
+                    help="floor, round, start, steps, joined by commas: a series never negative is "
+                         "not forecast below 0, a series of whole values is forecast in whole values, "
+                         "a series that opens on zeros is read from its first value, a series that "
+                         "never falls is read by its steps")
     ap.add_argument("--batch-size", type=int, default=64)
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     a = ap.parse_args()
