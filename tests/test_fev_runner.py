@@ -133,6 +133,41 @@ def test_an_item_is_read_at_the_cadence_under_which_its_own_context_is_forecast_
     assert EF.item_cadences(Model(), x, None, torch.tensor([TARGET, KNOWN]), 4.0).tolist() == [4.0] * 3 and asked == [4.0]
 
 
+def test_a_task_is_read_at_the_cadence_under_which_the_held_out_end_of_its_contexts_is_forecast_best():
+    import numpy as np
+    import torch
+    from timessm.conditioned import KNOWN
+    from timessm.patched import TARGET
+
+    class Model:
+        delta_range, patch = (1 / 64, 8.0), 16
+
+        def __init__(self, best):
+            self.best, self.asked = best, []
+
+        def forecast_items(self, x, n, w, roles, future):
+            # What a row known in advance says over the held-out steps is the forecast of the target, the
+            # further from it the further the cadence from the best one.
+            self.asked.append((float(w[0]), tuple(x.shape)))
+            assert torch.isnan(future[:, 0]).all() and torch.isfinite(future[:, 1]).all()
+            center = future[:, 1] + abs(np.log(float(w[0]) / self.best))
+            return {"quantiles_denorm": center[:, None, :, None] + torch.linspace(-0.1, 0.1, 9).expand(len(x), 2, n, 9)}
+
+    rng = np.random.default_rng(0)
+    items = []
+    for length in (200, 120, 40, 300):                                  # 40: too short to hold the horizon out
+        target = rng.normal(size=length).astype(np.float32)
+        items.append((np.stack([target, target]), None, None))
+    roles = torch.tensor([TARGET, KNOWN])
+    model = Model(2.0)
+    assert EF.held_out_cadence(model, items, roles, 0.5, 24, 2) == 2.0
+    assert [w for w, _ in model.asked[::2]] == [0.5 / 16, 0.5 / 4, 0.5, 2.0, 8.0]      # 32 is beyond the range of the model
+    assert [shape for _, shape in model.asked[:2]] == [(2, 2, 176), (1, 2, 276)]         # the horizon is held out of each context
+    assert EF.held_out_cadence(Model(0.5), items, roles, 0.5, 24, 8) == 0.5
+    assert EF.held_out_cadence(Model(1 / 32), items, roles, 0.5, 24, 8) == 0.5 / 16
+    assert EF.held_out_cadence(model, items[2:3], roles, 0.5, 24, 8) == 0.5               # nothing to hold out: the task's own
+
+
 def test_the_calendar_of_an_item_is_the_one_the_trunk_is_trained_beside():
     import numpy as np
     from timessm.corpus import calendar
