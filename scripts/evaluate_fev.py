@@ -670,6 +670,10 @@ def main():
     ap.add_argument("--calendar", action="store_true",
                     help="a model that reads items is given the calendar of each item's dates (where "
                          "each instant stands in its day, its week and its year) as rows known in advance")
+    ap.add_argument("--norm-window", type=int, default=None,
+                    help="steps the causal frame of a token of the model looks back over (a multiple of "
+                         "its patch): a context longer than that is read in the frame of its end rather "
+                         "than of its whole; by default, all that precedes the token")
     ap.add_argument("--batch-size", type=int, default=64)
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     a = ap.parse_args()
@@ -683,6 +687,10 @@ def main():
     device = torch.device(a.device)
     model, items = load_model(a.model, a.graft, a.alone)
     model = model.to(device).eval()
+    if a.norm_window:
+        if not hasattr(model, "norm_window") or a.norm_window % model.patch:
+            ap.error("--norm-window needs a model whose causal frame takes a window, and a multiple of its patch")
+        model.norm_window = a.norm_window
     how = f"graft_{Path(a.graft).stem}" if a.graft else "items" if items else a.stack
     name = a.name or (f"{Path(a.model).name}_{how}"
                       + ("" if a.covariates == "none" else f"_{a.covariates}"))
