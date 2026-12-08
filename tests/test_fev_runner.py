@@ -102,6 +102,37 @@ def test_a_flag_under_which_the_target_was_always_zero_shuts_its_forecast():
         np.testing.assert_array_equal(EF.shut(fan, target.astype(np.float32), [(flag, ahead)], support), fan)
 
 
+def test_an_item_is_read_at_the_cadence_under_which_its_own_context_is_forecast_best(monkeypatch):
+    import numpy as np
+    import torch
+    from timessm import regress as RG
+    from timessm.conditioned import KNOWN
+    from timessm.patched import TARGET
+
+    class Model:
+        delta_range = (1 / 64, 8.0)
+
+    rng = np.random.default_rng(0)
+    seen = rng.normal(size=(3, 2, 4096))
+    seen[2, 0, :1000] = np.nan                                           # a target that starts late
+    best, asked = (0.5, 2.0, 8.0), []
+
+    def backtest_items(model, x, w, roles, future, valid, n):
+        asked.append(float(w[0]))
+        miss = np.array([abs(np.log(float(w[b]) / best[b])) for b in range(3)])
+        fit = seen + 0.1 + np.stack([miss, 5 - miss], 1)[:, :, None]     # the row known in advance says the opposite
+        fit[:, :, :32] = np.nan                                          # nothing is forecast from the first tokens
+        return {"fit": fit, "x": seen}
+
+    monkeypatch.setattr(RG, "backtest_items", backtest_items)
+    x = torch.zeros(3, 2, 4096)
+    got = EF.item_cadences(Model(), x, None, torch.tensor([TARGET, KNOWN]), 0.5)
+    assert asked == [0.5, 2.0, 8.0]                                      # 32 and 128 are beyond what the model was trained at
+    assert got.tolist() == [0.5, 2.0, 8.0] and got.dtype == torch.float32
+    asked.clear()
+    assert EF.item_cadences(Model(), x, None, torch.tensor([TARGET, KNOWN]), 4.0).tolist() == [4.0] * 3 and asked == [4.0]
+
+
 def test_the_calendar_of_an_item_is_the_one_the_trunk_is_trained_beside():
     import numpy as np
     from timessm.corpus import calendar

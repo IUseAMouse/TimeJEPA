@@ -43,6 +43,12 @@ of these.
 advance: where each instant stands in its day, its week and its year, the rows the trunk is
 trained beside (timessm.corpus.calendar). Off by default.
 
+`--cadence context` has a model that reads items choose, item by item, the cadence it is told
+(the rate knob w, 24 over the season of the task by default): among that one and those 4, 16,
+64 and 256 times as coarse within the range of the model, the one under which its own
+next-patch median errs least over the end of the item's context (item_cadences). Nothing is
+fitted and nothing of the horizon is seen. Off by default.
+
 The output is one row per task in fev's own format (Task.evaluation_summary), so
 fev.leaderboard and the result files of the fev repository compare with it directly. A task
 already in the output file is skipped: an interrupted run resumes where it stopped.
@@ -57,6 +63,7 @@ import logging
 import os
 import sys
 import time
+import warnings
 from pathlib import Path
 from typing import List, Optional, Sequence
 
@@ -369,12 +376,41 @@ def calendar_rows(past, future):
     return list(rows[:, :len(past)]), list(rows[:, len(past):])
 
 
+COARSER, CADENCE_TAIL = (1, 4, 16, 64, 256), 2048
+
+
+def item_cadences(model, x, fut, roles, w: float) -> torch.Tensor:
+    """The cadence each item of a batch (x [B, V, L], fut [B, V, h], roles [V]) is read at, [B]:
+    among w and the cadences COARSER times it within the range of the model, the one under
+    which the next-patch median of its target rows errs least over the last CADENCE_TAIL steps
+    of its context, each row over its own deviation there."""
+    from timessm import regress as RG
+    from timessm.patched import TARGET
+
+    grid = [w * c for c in COARSER if c == 1 or w * c <= model.delta_range[1]]
+    target = (roles == TARGET).cpu().numpy()
+    errors = []
+    for g in grid:
+        with torch.no_grad():
+            back = RG.backtest_items(model, x, torch.full((len(x),), float(g), device=x.device),
+                                     roles, fut, None, 1)
+        fit, seen = back["fit"][:, target, -CADENCE_TAIL:], back["x"][:, target, -CADENCE_TAIL:]
+        with np.errstate(invalid="ignore", divide="ignore"), warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            miss = np.nanmean(np.abs(fit - seen), -1) / np.nanstd(np.where(np.isfinite(fit), seen, np.nan), -1)
+            errors.append(np.nanmean(np.where(np.isfinite(miss), miss, np.nan), -1))
+    errors = np.where(np.isfinite(errors), errors, np.inf)             # [grid, B]
+    return torch.tensor(np.asarray(grid)[errors.argmin(0)], dtype=torch.float32, device=x.device)
+
+
 def predict_task_items(model, task, device, batch_rows: int, flip: bool = True,
-                       regress: bool = False, support: str = "", calendar: bool = False):
+                       regress: bool = False, support: str = "", calendar: bool = False,
+                       cadence: str = "season"):
     """Predictions of a conditioned model for every window of a fev task: each item read
     whole (targets, known and past covariates). `regress`: the in-context regression on the
     rows given in advance, on top (items_regress). `calendar`: the calendar of its dates is
-    read beside each item, as rows known in advance (calendar_rows)."""
+    read beside each item, as rows known in advance (calendar_rows). `cadence` "context": each
+    item is read at the cadence its own context designates (item_cadences)."""
     import datasets
     from timessm.conditioned import KNOWN
     from timessm.patched import PAST_COVARIATE, TARGET
@@ -425,6 +461,10 @@ def predict_task_items(model, task, device, batch_rows: int, flip: bool = True,
             x = torch.from_numpy(x).to(device)
             fut = torch.from_numpy(np.stack([items[i][1] for i in chunk])).to(device)
             w = torch.full((len(chunk),), float(w_item), device=device)
+            if cadence == "context":
+                w = item_cadences(model, x, fut, role_t, float(w_item))
+                info["coarser"] = info.get("coarser", 0) + int((w > 1.5 * w_item).sum())
+                info["items"] = info.get("items", 0) + len(chunk)
             with torch.no_grad():
                 out = model.forecast_items(x, n=h, w=w, roles=role_t, future=fut)
                 quants = out["quantiles_denorm"].double()
@@ -510,6 +550,10 @@ def main():
                          "a series that opens on zeros is read from its first value, a series that "
                          "never falls is read by its steps, an item is forecast at 0 where a known flag "
                          "takes a value under which its target was always 0")
+    ap.add_argument("--cadence", default="season", choices=("season", "context"),
+                    help="the cadence a model that reads items is told: that of the task's season, or "
+                         "for each item the one, among it and coarser ones, under which the model "
+                         "errs least over the item's own context")
     ap.add_argument("--calendar", action="store_true",
                     help="a model that reads items is given the calendar of each item's dates (where "
                          "each instant stands in its day, its week and its year) as rows known in advance")
@@ -553,7 +597,8 @@ def main():
             predictions, info = predict_task_items(model, task, device, a.batch_size,
                                                    flip=a.stack != "raw",
                                                    regress=a.covariates == "regress",
-                                                   support=a.support, calendar=a.calendar)
+                                                   support=a.support, calendar=a.calendar,
+                                                   cadence=a.cadence)
         else:
             predictions, info = predict_task(model, task, a.stack, device, a.batch_size,
                                              a.covariates, a.selection_series, a.support,
