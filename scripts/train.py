@@ -217,6 +217,7 @@ def main(cfg: DictConfig):
             
             # Pretrained weights & Strategy
             pretrained_encoder_path=cfg.training.get('pretrained_encoder_path'),
+            pretrained_encoder_trusted=cfg.training.get('pretrained_encoder_trusted', False),
             finetune_mode=cfg.training.get('finetune_mode', 'gradual_unfreeze'),
             unfreeze_after_epoch=cfg.training.unfreeze_after_epoch,
             

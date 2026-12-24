@@ -57,7 +57,7 @@ def main():
         cfg = compose(config_name=args.model_config)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model = create_model_from_config(cfg)
-    model = load_checkpoint(model, args.checkpoint, device)
+    model = load_checkpoint(model, args.checkpoint, device, trusted=True)
     model.to(device).eval()
 
     gate = model.decoder.decoder.z_gate

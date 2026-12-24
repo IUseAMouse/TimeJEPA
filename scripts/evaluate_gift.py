@@ -38,7 +38,10 @@ Flags (`+key=value`; any other `+key` is refused, see KNOWN_FLAGS). Each
 inference variant writes to its own gift<tag> directory.
 
   Run
-    checkpoint_path          checkpoint to evaluate (exclusive with model.external)
+    checkpoint_path          checkpoint to evaluate (exclusive with model.external); a
+                             .safetensors file, or a checkpoint read with weights_only
+    trusted_checkpoint       read checkpoint_path and energy_ckpt as full Lightning
+                             checkpoints (code in the file can run: known origin only)
     gift_data_dir            benchmark root (default data/gift_eval)
     gift_configs             comma-separated subset of configs
     gift_terms               short, medium or long only
@@ -1212,8 +1215,8 @@ def _build_energy_judge(cfg, device):
     ecfg = (_compose(config_name=str(cfg.energy_config))
             if cfg.get("energy_config") else cfg)
     judge = create_model_from_config(ecfg)
-    judge = load_checkpoint(judge, str(cfg.energy_ckpt), device,
-                            allow_partial=True).eval()
+    judge = load_checkpoint(judge, str(cfg.energy_ckpt), device, allow_partial=True,
+                            trusted=bool(cfg.get("trusted_checkpoint", False))).eval()
     logger.info(f"energy judge: {cfg.energy_ckpt}")
     return judge
 
@@ -1251,7 +1254,7 @@ KNOWN_FLAGS = frozenset((
     "freq_delta", "dump_per_k",
     "refine", "refine_alpha", "refine_contextualized", "refine_energy",
     "refine_eps", "refine_judge", "refine_noise", "refine_step", "refine_steps",
-    "refine_target", "seed", "tta_flip", "tta_lookbacks", "tta_shifts", "clip_nonneg",
+    "refine_target", "seed", "trusted_checkpoint", "tta_flip", "tta_lookbacks", "tta_shifts", "clip_nonneg",
     "multivariate",
     "bias", "bias_lambdas", "spread", "spread_grid",
     "ttt", "ttt_steps", "ttt_lr", "ttt_gate", "ttt_margin",
@@ -1456,7 +1459,8 @@ def main(cfg: DictConfig):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model = create_model_from_config(cfg)
     if external is None:
-        model = load_checkpoint(model, checkpoint_path, device)
+        model = load_checkpoint(model, checkpoint_path, device,
+                                trusted=bool(cfg.get("trusted_checkpoint", False)))
         run_stem = Path(checkpoint_path).stem
         ckpt_stat = Path(checkpoint_path).stat()
         fingerprint = f"{ckpt_stat.st_mtime_ns}:{ckpt_stat.st_size}"

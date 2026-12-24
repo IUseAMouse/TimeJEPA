@@ -318,6 +318,7 @@ def build_from_config(cfg: DictConfig) -> RateINForecaster:
                        `load_checkpoint`, the inner's refusal contract);
                        null at evaluation, the Lightning checkpoint of the
                        wrapper carries the inner
+      inner_trusted    read inner_checkpoint as a full Lightning checkpoint
       model_len, n_modes, hidden, min_period, max_period, q, min_blocks,
       k_min, k_max, k_prior, rate_grad (exact | fd), fd_delta
     The inner is built from a copy of the config whose `model.builder` is
@@ -336,7 +337,8 @@ def build_from_config(cfg: DictConfig) -> RateINForecaster:
     inner_cfg.model.seq_length = model_len
     inner = create_model_from_config(inner_cfg)
     if rl.get("inner_checkpoint"):
-        inner = load_checkpoint(inner, str(rl.inner_checkpoint), torch.device("cpu"))
+        inner = load_checkpoint(inner, str(rl.inner_checkpoint), torch.device("cpu"),
+                                trusted=bool(rl.get("inner_trusted", False)))
     selector = RateSelector(int(rl.get("n_modes", 48)), int(rl.get("hidden", 32)),
                             float(rl.get("min_period", 2.0)), float(rl.get("max_period", 2048.0)),
                             float(rl.get("q", 4.0)))

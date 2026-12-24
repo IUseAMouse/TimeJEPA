@@ -2,7 +2,7 @@
 Communication demo: TimeJEPA forecasts a video, pixel by pixel.
 
     python scripts/forecast_video.py --scene pendulum \\
-        --checkpoint checkpoints/timejepa_lotsa_tiny_v3_zs/pretrain_False/<champion>.ckpt \\
+        --checkpoint checkpoints/timejepa_lotsa_tiny_v3_zs/pretrain_False/<champion>.ckpt --trusted \\
         --model-config lotsa_tiny_v3_eval
 
 Each pixel is a univariate intensity series, handled exactly like the harness
@@ -664,6 +664,8 @@ def main():
     ap.add_argument("--text", default="TJ",
                     help="obstacle text for the letters scene")
     ap.add_argument("--checkpoint", required=True)
+    ap.add_argument("--trusted", action="store_true",
+                    help="read a full Lightning checkpoint (code in the file can run: known origin only)")
     ap.add_argument("--model-config", default="lotsa_tiny_v3_eval")
     ap.add_argument("--config-dir", default=None,
                     help="Hydra config directory (default: this repo's configs/model); "
@@ -726,8 +728,8 @@ def main():
     # (JEPA gives it no gradient), so loading succeeds and the outputs are
     # plausible noise. The reliable discriminant is the Lightning
     # hyper_parameters of the training module.
-    hp = torch.load(args.checkpoint, map_location="cpu",
-                    weights_only=False).get("hyper_parameters", {})
+    hp = (torch.load(args.checkpoint, map_location="cpu", weights_only=False).get("hyper_parameters", {})
+          if args.trusted else {})
     if "finetune_mode" not in hp and "contextualized_targets" in hp:
         raise SystemExit(
             f"REFUSED: {args.checkpoint} is a PRETRAIN checkpoint "
@@ -741,7 +743,7 @@ def main():
         cfg = compose(config_name=args.model_config)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model = create_model_from_config(cfg)
-    model = load_checkpoint(model, args.checkpoint, device)
+    model = load_checkpoint(model, args.checkpoint, device, trusted=args.trusted)
     model.to(device).eval()
 
     if args.mode == "pca":

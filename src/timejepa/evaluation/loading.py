@@ -9,6 +9,7 @@ import logging
 
 import torch
 from omegaconf import DictConfig
+from safetensors.torch import load_file
 
 from ..models import JEPATST
 from ..models.jepa_tst import filter_loadable
@@ -94,6 +95,7 @@ def load_checkpoint(
     checkpoint_path: str,
     device: torch.device,
     allow_partial: bool = False,
+    trusted: bool = False,
 ) -> torch.nn.Module:
     """
     Load a checkpoint: Lightning format (state_dict with 'model.' prefix),
@@ -105,11 +107,18 @@ def load_checkpoint(
     the decoder swap (point head to quantile head); an encoder or predictor
     mismatch would score freshly initialised weights. `allow_partial=True`
     lifts the refusal; only the energy judge of +ratein=energy uses it.
+
+    A .safetensors file is read as the state dict of a Lightning checkpoint. Any other file is read
+    with weights_only=True, so no code in it runs; a Lightning checkpoint
+    (OmegaConf hyper-parameters) needs `trusted=True`, for a file whose
+    origin is known.
     """
     logger.info(f"Loading checkpoint: {checkpoint_path}")
 
-    # weights_only=False for OmegaConf objects stored in the checkpoint.
-    checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=False)
+    if str(checkpoint_path).endswith(".safetensors"):
+        checkpoint = {"state_dict": load_file(str(checkpoint_path), device=str(device))}
+    else:
+        checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=not trusted)
 
     if 'state_dict' in checkpoint:
         state_dict = checkpoint['state_dict']

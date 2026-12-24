@@ -103,7 +103,7 @@ def main(cfg: DictConfig):
     device = torch.device(str(rc.device))
     wrapper = create_model_from_config(cfg).to(device)
     if cfg.get("checkpoint_path"):
-        wrapper = load_checkpoint(wrapper, str(cfg.checkpoint_path), device)
+        wrapper = load_checkpoint(wrapper, str(cfg.checkpoint_path), device, trusted=True)
     assert sum(p.numel() for p in wrapper.parameters() if p.requires_grad) == \
         sum(p.numel() for p in wrapper.layer.parameters()), "only the layer may train"
     horizon = int(cfg.model.prediction_length)

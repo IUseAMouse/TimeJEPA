@@ -263,7 +263,7 @@ def main():
     with initialize_config_dir(version_base=None, config_dir=config_dir):
         cfg = compose(config_name=args.model_config)
     model = create_model_from_config(cfg)
-    load_checkpoint(model, args.checkpoint, torch.device("cpu"))
+    load_checkpoint(model, args.checkpoint, torch.device("cpu"), trusted=True)
     model.eval()
 
     results = {"checkpoint": args.checkpoint, "standalone": args.standalone_targets,

@@ -359,7 +359,7 @@ def main():
         with initialize_config_dir(version_base=None, config_dir=config_dir):
             cfg = compose(config_name=args.judge_config)
         judge = create_model_from_config(cfg)
-        judge = load_checkpoint(judge, args.judge_checkpoint, device)
+        judge = load_checkpoint(judge, args.judge_checkpoint, device, trusted=True)
         judge.to(device).eval()
     proposer = None
     if args.proposer == "self":
@@ -368,7 +368,7 @@ def main():
         with initialize_config_dir(version_base=None, config_dir=config_dir):
             pcfg = compose(config_name=args.proposer_config)
         proposer = create_model_from_config(pcfg)
-        proposer = load_checkpoint(proposer, args.proposer_checkpoint, device)
+        proposer = load_checkpoint(proposer, args.proposer_checkpoint, device, trusted=True)
         proposer.to(device).eval()
     else:
         prop = TTMProposer(args.ttm_model, device, revision=args.ttm_revision)

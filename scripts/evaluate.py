@@ -8,6 +8,8 @@ Supports:
 Usage:
     # Evaluate on local datasets
     python scripts/evaluate.py +checkpoint_path=path/to/checkpoint.ckpt
+    # A Lightning checkpoint of known origin (its OmegaConf hyper-parameters), or a .safetensors file without the flag
+    python scripts/evaluate.py +checkpoint_path=path/to/checkpoint.ckpt +trusted_checkpoint=true
     python scripts/evaluate.py +checkpoint_path=path/to/checkpoint.ckpt data.datasets_eval=[traffic,electricity]
     
     # Evaluate on Nixtla benchmarks
@@ -888,7 +890,8 @@ def main(cfg: DictConfig):
     
     logger.info("Creating model with native architecture...")
     model = create_model_from_config(cfg)
-    model = load_checkpoint(model, checkpoint_path, device)
+    model = load_checkpoint(model, checkpoint_path, device,
+                            trusted=bool(cfg.get('trusted_checkpoint', False)))
     model.set_pretrain_mode(mode=False)
     
     native_horizon = cfg.model.prediction_length

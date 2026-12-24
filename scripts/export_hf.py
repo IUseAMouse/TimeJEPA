@@ -58,7 +58,7 @@ def main():
     with initialize_config_dir(version_base=None, config_dir=str(HERE / "configs" / "model")):
         cfg = compose(config_name=args.model_config)
     model = create_model_from_config(cfg)
-    load_checkpoint(model, args.checkpoint, torch.device("cpu"))
+    load_checkpoint(model, args.checkpoint, torch.device("cpu"), trusted=True)
     out = export(model, cfg.model, args.out, judge_standalone_targets=args.standalone_targets)
     shutil.copy(args.checkpoint, out / Path(args.checkpoint).name)
     card = (HERE / args.card).read_text()

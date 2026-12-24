@@ -7,6 +7,7 @@ Uses the pretrained encoder and predictor to forecast actual values.
 import pytorch_lightning as pl
 import torch
 import torch.nn as nn
+from safetensors.torch import load_file
 from typing import Dict, Any, Optional, Literal, List
 import logging
 
@@ -43,6 +44,7 @@ class FinetuneModule(pl.LightningModule):
         self,
         model: JEPATST,
         pretrained_encoder_path: Optional[str] = None,
+        pretrained_encoder_trusted: bool = False,
         
         # Finetuning strategy
         finetune_mode: Literal['linear_probe', 'full_finetune', 'gradual_unfreeze'] = 'linear_probe',
@@ -259,7 +261,7 @@ class FinetuneModule(pl.LightningModule):
 
         # Load pretrained weights if provided
         if pretrained_encoder_path is not None:
-            self.load_pretrained_encoder(pretrained_encoder_path)
+            self.load_pretrained_encoder(pretrained_encoder_path, pretrained_encoder_trusted)
         if self.lambda_anchor > 0 or self.lambda_joint > 0:
             # load_pretrained_encoder skips the target_encoder keys, so the
             # target encoder still holds random construction weights. Copy
@@ -300,9 +302,14 @@ class FinetuneModule(pl.LightningModule):
         joint_target == 'ema'."""
         self.model.update_target_encoder(step, max_steps)
 
-    def load_pretrained_encoder(self, checkpoint_path: str):
-        """Load pretrained encoder and predictor weights."""
-        checkpoint = torch.load(checkpoint_path, map_location='cpu', weights_only=False)
+    def load_pretrained_encoder(self, checkpoint_path: str, trusted: bool = False):
+        """Load pretrained encoder and predictor weights: a .safetensors file, a
+        checkpoint read with weights_only, or with `trusted` a full Lightning
+        checkpoint (code in the file can run: known origin only)."""
+        if str(checkpoint_path).endswith(".safetensors"):
+            checkpoint = {"state_dict": load_file(str(checkpoint_path))}
+        else:
+            checkpoint = torch.load(checkpoint_path, map_location='cpu', weights_only=not trusted)
         
         if 'state_dict' in checkpoint:
             # Lightning checkpoint

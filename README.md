@@ -234,16 +234,20 @@ python scripts/train.py --config-name lotsa_tiny_v3 wandb.run_name=my-run
 
 # Finetune with the forecasting head (one cosine epoch, every checkpoint kept)
 python scripts/train.py --config-name lotsa_tiny_v3_zeroshot \
-    '+training.pretrained_encoder_path="checkpoints/.../<ckpt>"'
+    '+training.pretrained_encoder_path="checkpoints/.../<ckpt>"' +training.pretrained_encoder_trusted=true
 
 # GIFT-Eval, 97 configs, under 15 minutes on one 3090 (sign flip and
 # backtest resampling, the inference of the table above)
 python scripts/evaluate_gift.py --config-name lotsa_tiny_v3_eval \
-    '+checkpoint_path="checkpoints/.../<ckpt>"' +tta_flip=true +ratein=backtest
+    '+checkpoint_path="checkpoints/.../<ckpt>"' +trusted_checkpoint=true +tta_flip=true +ratein=backtest
 
 # Video demo: every pixel forecast as an independent series
 python scripts/forecast_video.py
 ```
+
+A checkpoint is read with `weights_only=True`, so no code in it runs; the `trusted` keys
+above read a full Lightning checkpoint (its OmegaConf hyper-parameters), for a file of known
+origin. A `.safetensors` file needs neither.
 
 ## Project structure
 

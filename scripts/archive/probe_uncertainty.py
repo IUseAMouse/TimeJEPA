@@ -187,7 +187,7 @@ def main(cfg: DictConfig):
         raise ValueError("Specify with: +checkpoint_path=path/to/finetuned.ckpt")
 
     model = create_model_from_config(cfg)
-    model = load_checkpoint(model, ckpt, device)
+    model = load_checkpoint(model, ckpt, device, trusted=True)
     model.set_pretrain_mode(False)
 
     datasets = cfg.get("nixtla") or ["ettm1", "ettm2", "traffic", "exchange"]

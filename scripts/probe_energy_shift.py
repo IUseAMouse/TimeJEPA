@@ -87,14 +87,14 @@ def main():
         cfg = compose(config_name=args.model_config)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model = create_model_from_config(cfg)
-    load_checkpoint(model, args.checkpoint, device)
+    load_checkpoint(model, args.checkpoint, device, trusted=True)
     model.to(device).eval()
     judge = model
     if args.judge_checkpoint:
         with initialize_config_dir(version_base=None, config_dir=config_dir):
             jcfg = compose(config_name=args.judge_config or args.model_config)
         judge = create_model_from_config(jcfg)
-        load_checkpoint(judge, args.judge_checkpoint, device)
+        load_checkpoint(judge, args.judge_checkpoint, device, trusted=True)
         judge.to(device).eval()
         if (judge.patching.patch_size != model.patching.patch_size
                 or judge.patching.stride != model.patching.stride):

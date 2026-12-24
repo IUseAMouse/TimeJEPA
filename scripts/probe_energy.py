@@ -142,7 +142,7 @@ def main():
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model = create_model_from_config(cfg)
-    load_checkpoint(model, args.checkpoint, device)
+    load_checkpoint(model, args.checkpoint, device, trusted=True)
     model.to(device).eval()
 
     rng = np.random.default_rng(args.seed)
